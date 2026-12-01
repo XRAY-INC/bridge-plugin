@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .runtime import (
     DEFAULT_API_URL,
@@ -190,6 +190,11 @@ class BridgeConfig:
     agency_api_key: str | None = None
     is_internal_target: bool = False
     work_bound: bool = False
+    disabled: bool = False
+    disabled_source: str | None = None
+    snapshots_enabled: bool = True
+    snapshots_disabled_source: str | None = None
+    config_is_opt_out_only: bool = False
     config_path: Path | None = None
     credentials_path: Path = field(default_factory=lambda: Path.home() / ".config" / "bridge" / "credentials.json")
     workspace_root: Path = field(default_factory=Path.cwd)
@@ -217,6 +222,11 @@ class BridgeConfig:
             agency_api_key=self.agency_api_key,
             is_internal_target=True,
             work_bound=self.work_bound,
+            disabled=self.disabled,
+            disabled_source=self.disabled_source,
+            snapshots_enabled=self.snapshots_enabled,
+            snapshots_disabled_source=self.snapshots_disabled_source,
+            config_is_opt_out_only=self.config_is_opt_out_only,
             config_path=self.config_path,
             credentials_path=self.credentials_path,
             workspace_root=self.workspace_root,
@@ -231,9 +241,11 @@ class BridgeConfig:
         Global ~/.config/bridge/credentials.json or global API keys NEVER turn an unbound
         personal/local folder into a WORK context.
         """
+        if self.disabled:
+            return False
         if self.work_bound:
             return True
-        if self.config_path is not None and self.config_path.is_file():
+        if self.config_path is not None and self.config_path.is_file() and not self.config_is_opt_out_only:
             return True
         if self.project_name or self.client_name:
             return True
@@ -556,6 +568,260 @@ def save_session_user(
     return path
 
 
+OPT_OUT_ONLY_KEYS = frozenset({"disabled", "enabled", "snapshots", "savepoints", "autoSavepoint"})
+
+
+def _parse_bool_flag(raw: Any) -> bool | None:
+    """Parse boolean or common truthy/falsy string flags, returning None when unset/unrecognized."""
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return bool(raw)
+    if isinstance(raw, str):
+        cleaned = raw.strip().lower()
+        if cleaned in ("1", "true", "yes", "on", "enabled"):
+            return True
+        if cleaned in ("0", "false", "no", "off", "disabled"):
+            return False
+    return None
+
+
+def _normalize_resolved_path(path_value: str | Path) -> str:
+    """Return canonical resolved string path for consistent path matching and storage."""
+    return str(Path(path_value).expanduser().resolve())
+
+
+def _match_most_specific_path(targets: Sequence[Path], candidates: Sequence[Any]) -> str | None:
+    """Return the longest candidate path matching any target (exact or ancestor), or None."""
+    resolved_targets: list[Path] = []
+    for t in targets:
+        try:
+            resolved_targets.append(t.resolve())
+        except OSError:
+            continue
+    if not resolved_targets or not candidates:
+        return None
+
+    best_match: str | None = None
+    best_len = -1
+    for raw in candidates:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        try:
+            cand = Path(raw.strip()).expanduser().resolve()
+        except OSError:
+            continue
+        cand_str = str(cand)
+        for tgt in resolved_targets:
+            if tgt == cand or cand in tgt.parents:
+                if len(cand_str) > best_len:
+                    best_len = len(cand_str)
+                    best_match = cand_str
+                break
+    return best_match
+
+
+def _find_nobridge_marker(work_dir: Path, workspace_root: Path) -> Path | None:
+    """Walk from work_dir up to workspace_root looking for a .nobridge marker file."""
+    try:
+        cur = work_dir.resolve()
+        ws = workspace_root.resolve()
+    except OSError:
+        return None
+    try:
+        home_dir = Path.home().resolve()
+    except OSError:
+        home_dir = None
+
+    for directory in (cur, *cur.parents):
+        if directory != cur and home_dir is not None and directory == home_dir:
+            break
+        marker = directory / ".nobridge"
+        if marker.is_file():
+            return marker
+        if directory == ws:
+            break
+    return None
+
+
+def save_disabled_path(
+    target_path: Path,
+    *,
+    disable: bool,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Add or remove target_path in credentials.json disabledPaths without touching the repo."""
+    cred_path = get_credentials_path(env=env)
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_user_credentials(env=env)
+    resolved_str = _normalize_resolved_path(target_path)
+
+    raw_paths = existing.get("disabledPaths") if isinstance(existing.get("disabledPaths"), list) else []
+    normalized: list[str] = []
+    seen: set[str] = set()
+    for item in raw_paths:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        try:
+            norm = _normalize_resolved_path(item)
+        except OSError:
+            norm = item.strip()
+        if norm not in seen:
+            seen.add(norm)
+            normalized.append(norm)
+
+    if disable:
+        if resolved_str not in seen:
+            normalized.append(resolved_str)
+    else:
+        normalized = [p for p in normalized if p != resolved_str]
+
+    payload: dict[str, Any] = {
+        **existing,
+        "disabledPaths": normalized,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    cred_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(cred_path, 0o600)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "path": str(cred_path),
+        "targetPath": resolved_str,
+        "disabled": disable,
+        "disabledPaths": normalized,
+    }
+
+
+def save_snapshots_config(
+    *,
+    global_enabled: bool | None = None,
+    target_path: Path | None = None,
+    path_enabled: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Persist global or per-path snapshot settings into credentials.json."""
+    cred_path = get_credentials_path(env=env)
+    cred_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = load_user_credentials(env=env)
+
+    raw_snaps = existing.get("snapshots")
+    if isinstance(raw_snaps, bool):
+        snaps_cfg: dict[str, Any] = {
+            "enabled": raw_snaps,
+            "disabledPaths": [],
+            "enabledPaths": [],
+        }
+    elif isinstance(raw_snaps, dict):
+        snaps_cfg = {
+            "enabled": bool(raw_snaps.get("enabled", True)),
+            "disabledPaths": list(raw_snaps.get("disabledPaths") or []) if isinstance(raw_snaps.get("disabledPaths"), list) else [],
+            "enabledPaths": list(raw_snaps.get("enabledPaths") or []) if isinstance(raw_snaps.get("enabledPaths"), list) else [],
+        }
+    else:
+        snaps_cfg = {
+            "enabled": True,
+            "disabledPaths": [],
+            "enabledPaths": [],
+        }
+
+    def _dedup_paths(items: Sequence[Any]) -> list[str]:
+        out: list[str] = []
+        seen_set: set[str] = set()
+        for entry in items:
+            if not isinstance(entry, str) or not entry.strip():
+                continue
+            try:
+                norm = _normalize_resolved_path(entry)
+            except OSError:
+                norm = entry.strip()
+            if norm not in seen_set:
+                seen_set.add(norm)
+                out.append(norm)
+        return out
+
+    disabled_paths = _dedup_paths(snaps_cfg["disabledPaths"])
+    enabled_paths = _dedup_paths(snaps_cfg["enabledPaths"])
+    eff_enabled = bool(snaps_cfg["enabled"]) if global_enabled is None else bool(global_enabled)
+
+    resolved_target: str | None = None
+    if target_path is not None and path_enabled is not None:
+        resolved_target = _normalize_resolved_path(target_path)
+        if path_enabled is False:
+            if resolved_target not in disabled_paths:
+                disabled_paths.append(resolved_target)
+            enabled_paths = [p for p in enabled_paths if p != resolved_target]
+        else:
+            disabled_paths = [p for p in disabled_paths if p != resolved_target]
+            if not eff_enabled:
+                if resolved_target not in enabled_paths:
+                    enabled_paths.append(resolved_target)
+            else:
+                enabled_paths = [p for p in enabled_paths if p != resolved_target]
+
+    new_snaps = {
+        "enabled": eff_enabled,
+        "disabledPaths": disabled_paths,
+        "enabledPaths": enabled_paths,
+    }
+    payload: dict[str, Any] = {
+        **existing,
+        "snapshots": new_snaps,
+        "updatedAt": datetime.now(timezone.utc).isoformat(),
+    }
+    cred_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(cred_path, 0o600)
+    except Exception:
+        pass
+    return {
+        "ok": True,
+        "path": str(cred_path),
+        "targetPath": resolved_target,
+        "snapshots": new_snaps,
+    }
+
+
+def update_project_config_fields(
+    workspace_root: Path,
+    updates: Mapping[str, Any],
+    *,
+    existing_config_path: Path | None = None,
+) -> Path:
+    """Merge updates into existing project config (if inside workspace_root) or .bridge/bridge.json."""
+    target_path = workspace_root / CANONICAL_PROJECT_CONFIG_RELPATH
+    if existing_config_path is not None and existing_config_path.is_file():
+        try:
+            ws_res = workspace_root.resolve()
+            cfg_res = existing_config_path.resolve()
+            if cfg_res == ws_res or ws_res in cfg_res.parents:
+                target_path = existing_config_path
+        except OSError:
+            pass
+
+    existing_data: dict[str, Any] = {}
+    if target_path.is_file():
+        try:
+            loaded = json.loads(target_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_data = loaded
+        except Exception:
+            existing_data = {}
+
+    merged = dict(existing_data)
+    for k, v in updates.items():
+        if v is None:
+            merged.pop(k, None)
+        else:
+            merged[k] = v
+
+    target_path.parent.mkdir(parents=True, exist_ok=True)
+    target_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
+    return target_path
+
+
 def find_project_config_file(start_dir: Path | None = None) -> Path | None:
     """Walk up from start_dir to locate .bridge.json or .workspace-project.json.
 
@@ -602,18 +868,133 @@ def resolve_config(
     if cfg_file and cfg_file.is_file():
         workspace_root = cfg_file.parent.parent if cfg_file.parent.name == ".bridge" else cfg_file.parent
         try:
-            file_data = json.loads(cfg_file.read_text(encoding="utf-8"))
+            loaded_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(loaded_cfg, dict):
+                file_data = loaded_cfg
         except Exception:
             file_data = {}
+
+    config_is_opt_out_only = bool(
+        cfg_file is not None
+        and cfg_file.is_file()
+        and file_data
+        and set(file_data.keys()).issubset(OPT_OUT_ONLY_KEYS)
+    )
 
     creds = load_user_credentials(env=environ)
     cred_path = get_credentials_path(env=environ)
     workspaces_keyring = creds.get("workspaces") if isinstance(creds.get("workspaces"), dict) else {}
 
+    # Resolve per-project / environment disable state
+    disabled: bool | None = None
+    disabled_source: str | None = None
+
+    for env_key in ("BRIDGE_DISABLED", "BRIDGE_DISABLE"):
+        parsed_env = _parse_bool_flag(environ.get(env_key))
+        if parsed_env is not None:
+            disabled = parsed_env
+            disabled_source = "env" if parsed_env else None
+            break
+
+    if disabled is None and file_data:
+        if "disabled" in file_data:
+            parsed_proj = _parse_bool_flag(file_data.get("disabled"))
+            if parsed_proj is not None:
+                disabled = parsed_proj
+                disabled_source = "project" if parsed_proj else None
+        elif "enabled" in file_data:
+            parsed_proj = _parse_bool_flag(file_data.get("enabled"))
+            if parsed_proj is not None:
+                disabled = not parsed_proj
+                disabled_source = "project" if disabled else None
+
+    if disabled is None:
+        if _find_nobridge_marker(work_dir, workspace_root) is not None:
+            disabled = True
+            disabled_source = "marker"
+
+    if disabled is None:
+        raw_disabled_paths = creds.get("disabledPaths") if isinstance(creds.get("disabledPaths"), list) else []
+        if _match_most_specific_path([workspace_root, work_dir], raw_disabled_paths) is not None:
+            disabled = True
+            disabled_source = "credentials"
+
+    is_disabled = bool(disabled)
+
+    # Resolve snapshot / savepoint enablement
+    snapshots_enabled: bool | None = None
+    snapshots_disabled_source: str | None = None
+
+    if is_disabled:
+        snapshots_enabled = False
+        snapshots_disabled_source = "disabled"
+
+    if snapshots_enabled is None:
+        for env_key in ("BRIDGE_SNAPSHOTS", "BRIDGE_SAVEPOINTS", "BRIDGE_AUTO_SAVEPOINT"):
+            parsed_env = _parse_bool_flag(environ.get(env_key))
+            if parsed_env is not None:
+                snapshots_enabled = parsed_env
+                snapshots_disabled_source = None if parsed_env else "env"
+                break
+
+    if snapshots_enabled is None:
+        for env_key in ("BRIDGE_NO_SNAPSHOTS", "BRIDGE_NO_SAVEPOINTS"):
+            if _parse_bool_flag(environ.get(env_key)) is True:
+                snapshots_enabled = False
+                snapshots_disabled_source = "env"
+                break
+
+    if snapshots_enabled is None and str(environ.get("BRIDGE_MAX_SNAPSHOTS", "") or "").strip() == "0":
+        snapshots_enabled = False
+        snapshots_disabled_source = "env:BRIDGE_MAX_SNAPSHOTS=0"
+
+    if snapshots_enabled is None and file_data:
+        for proj_key in ("snapshots", "savepoints", "autoSavepoint"):
+            if proj_key not in file_data:
+                continue
+            val = file_data.get(proj_key)
+            if isinstance(val, dict) and "enabled" in val:
+                parsed_snap = _parse_bool_flag(val.get("enabled"))
+            else:
+                parsed_snap = _parse_bool_flag(val)
+            if parsed_snap is not None:
+                snapshots_enabled = parsed_snap
+                snapshots_disabled_source = None if parsed_snap else "project"
+                break
+
+    if snapshots_enabled is None:
+        creds_snaps = creds.get("snapshots")
+        if isinstance(creds_snaps, bool):
+            snapshots_enabled = creds_snaps
+            snapshots_disabled_source = None if creds_snaps else "credentials:global"
+        elif isinstance(creds_snaps, dict):
+            dis_list = creds_snaps.get("disabledPaths") if isinstance(creds_snaps.get("disabledPaths"), list) else []
+            ena_list = creds_snaps.get("enabledPaths") if isinstance(creds_snaps.get("enabledPaths"), list) else []
+            dis_match = _match_most_specific_path([workspace_root, work_dir], dis_list)
+            ena_match = _match_most_specific_path([workspace_root, work_dir], ena_list)
+            if dis_match is not None or ena_match is not None:
+                dis_len = len(dis_match) if dis_match is not None else -1
+                ena_len = len(ena_match) if ena_match is not None else -1
+                if dis_len >= ena_len:
+                    snapshots_enabled = False
+                    snapshots_disabled_source = "credentials:path"
+                else:
+                    snapshots_enabled = True
+                    snapshots_disabled_source = None
+            elif "enabled" in creds_snaps:
+                parsed_global = _parse_bool_flag(creds_snaps.get("enabled"))
+                if parsed_global is not None:
+                    snapshots_enabled = parsed_global
+                    snapshots_disabled_source = None if parsed_global else "credentials:global"
+
+    if snapshots_enabled is None:
+        snapshots_enabled = True
+        snapshots_disabled_source = None
+
     # Determine whether this directory is explicitly bound to a Bridge WORK context.
     # Unbound personal/local directories MUST stay LOCAL even if ~/.config/bridge/credentials.json exists.
     work_bound = bool(
-        (cfg_file is not None and cfg_file.is_file())
+        (cfg_file is not None and cfg_file.is_file() and not config_is_opt_out_only)
         or (explicit_org and str(explicit_org).strip())
         or (explicit_agency_org and str(explicit_agency_org).strip())
         or any(
@@ -816,6 +1197,11 @@ def resolve_config(
         agency_organization_id=agency_org_id,
         agency_api_key=agency_api_key,
         work_bound=work_bound,
+        disabled=is_disabled,
+        disabled_source=disabled_source,
+        snapshots_enabled=bool(snapshots_enabled),
+        snapshots_disabled_source=snapshots_disabled_source,
+        config_is_opt_out_only=config_is_opt_out_only,
         config_path=cfg_file,
         credentials_path=cred_path,
         workspace_root=workspace_root,

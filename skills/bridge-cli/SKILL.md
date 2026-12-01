@@ -203,6 +203,21 @@ brg savepoint prune
 brg savepoint prune --all
 brg savepoint prune --scan ~/Documents/Code
 
+# Disable/enable auto-snapshots (per-project, globally, or in .bridge/bridge.json) and inspect snapshot settings
+brg savepoint disable              # Disable auto-snapshots for this directory (stored in ~/.config/bridge/credentials.json)
+brg savepoint disable --prune      # Disable and wipe existing snapshots + run Git GC
+brg savepoint disable --global     # Disable auto-snapshots globally (use BRIDGE_SNAPSHOTS=0 for env override)
+brg savepoint disable --project    # Persist "snapshots": false in .bridge/bridge.json
+brg savepoint enable               # Re-enable auto-snapshots for this directory (overrides --global)
+brg savepoint status --json        # Show effective snapshot enablement, size caps, and opt-out paths
+
+# Disable/enable Bridge entirely per project (guard, auto-snapshots, and status-bar)
+brg disable                        # Disable this directory without creating repo files (or create a .nobridge marker / set BRIDGE_DISABLED=1)
+brg disable --prune                # Disable and prune existing snapshots
+brg disable --project              # Persist "disabled": true in .bridge/bridge.json
+brg disable --list                 # List disabled paths
+brg enable                         # Re-enable this directory
+
 # Rewind a single step or roll back to a named savepoint (rescuing untracked files to .bridge/rescued/)
 brg undo --dry-run
 brg undo

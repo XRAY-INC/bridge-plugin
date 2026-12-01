@@ -505,3 +505,246 @@ def test_savepoint_prune_keep_all_and_scan(tmp_path: Path) -> None:
     assert not resolve_config(cwd=repo_a, env=env).snapshots_path.exists()
     assert safety_mod.load_snapshots(resolve_config(cwd=repo_a, env=env)) == []
     assert _run_git(["for-each-ref", "--format=%(refname)", "refs/bridge-snapshots"], cwd=repo_a) == ""
+
+
+def test_disable_and_enable_bridge_per_project_via_credentials_and_marker(tmp_path: Path) -> None:
+    """Verify per-project `brg disable` / `enable`, nested inheritance, `.nobridge` marker, env, and `--project`."""
+    repo = tmp_path / "heavy-media-repo"
+    _init_git_repo(repo)
+    nested = repo / "assets" / "video"
+    nested.mkdir(parents=True)
+    (repo / "locked.cfg").write_text("LOCKED=1\n", encoding="utf-8")
+
+    creds_path = tmp_path / "creds.json"
+    env = {"BRIDGE_CREDENTIALS_PATH": str(creds_path)}
+
+    # Seed a frozen rule and a snapshot so we verify disable bypasses guard AND --prune cleans snapshots
+    assert run_cli(["freeze", "locked.cfg"], cwd=repo, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    assert run_cli(["savepoint", "create", "--label", "pre-disable", "--json"], cwd=repo, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    assert len(safety_mod.load_snapshots(resolve_config(cwd=repo, env=env))) == 1
+
+    # 1. `brg disable --prune` disables via credentials.json without writing .bridge/bridge.json
+    out_dis = NonTTYBuffer()
+    assert run_cli(["disable", "--prune", "--json"], cwd=repo, env=env, stdout_stream=out_dis) == EXIT_OK
+    dis_payload = json.loads(out_dis.getvalue())
+    assert dis_payload["ok"] is True
+    assert dis_payload["disabled"] is True
+    assert dis_payload["disabledSource"] == "credentials"
+    assert dis_payload["pruned"]["deletedSnapshots"] == 1
+    assert not (repo / ".bridge" / "bridge.json").exists()
+
+    # Nested subdirectories inherit disabled state
+    nested_cfg = resolve_config(cwd=nested, env=env)
+    assert nested_cfg.disabled is True
+    assert nested_cfg.snapshots_enabled is False
+    assert nested_cfg.is_work_context is False
+
+    # Guard allows edits, frozen files, and destructive-check bypass? Wait: guard is an instant allow no-op with zero snapshots
+    in_frozen = io.StringIO(json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(repo / "locked.cfg")}}))
+    out_frozen = NonTTYBuffer()
+    assert run_cli(["guard"], cwd=nested, env=env, stdin_stream=in_frozen, stdout_stream=out_frozen) == EXIT_OK
+    assert json.loads(out_frozen.getvalue()) == {}
+
+    in_bash = io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "echo hi > out.txt"}}))
+    out_bash = NonTTYBuffer()
+    assert run_cli(["guard"], cwd=nested, env=env, stdin_stream=in_bash, stdout_stream=out_bash) == EXIT_OK
+    assert json.loads(out_bash.getvalue()) == {}
+    assert not resolve_config(cwd=repo, env=env).snapshots_path.exists()
+
+    # Status bar emits empty injectSteps in hook mode and empty string in --text mode
+    out_hook = NonTTYBuffer()
+    in_hook = io.StringIO(json.dumps({"cwd": str(nested)}))
+    assert run_cli(["status-bar", "--hook"], cwd=nested, env=env, stdin_stream=in_hook, stdout_stream=out_hook) == EXIT_OK
+    assert json.loads(out_hook.getvalue()) == {"injectSteps": []}
+
+    out_text = NonTTYBuffer()
+    assert run_cli(["status-bar", "--text"], cwd=nested, env=env, stdout_stream=out_text) == EXIT_OK
+    assert out_text.getvalue() == ""
+
+    # `brg disable --list` lists the disabled path
+    out_list = NonTTYBuffer()
+    assert run_cli(["disable", "--list", "--json"], cwd=repo, env=env, stdout_stream=out_list) == EXIT_OK
+    list_payload = json.loads(out_list.getvalue())
+    assert str(repo.resolve()) in list_payload["disabledPaths"]
+    assert list_payload["disabled"] is True
+
+    # 2. `brg enable` restores guard behavior (frozen file is blocked again)
+    out_ena = NonTTYBuffer()
+    assert run_cli(["enable", "--json"], cwd=repo, env=env, stdout_stream=out_ena) == EXIT_OK
+    assert json.loads(out_ena.getvalue())["disabled"] is False
+
+    in_frozen2 = io.StringIO(json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(repo / "locked.cfg")}}))
+    out_frozen2 = NonTTYBuffer()
+    assert run_cli(["guard"], cwd=repo, env=env, stdin_stream=in_frozen2, stdout_stream=out_frozen2) == EXIT_CONCURRENCY_BLOCK
+
+    # 3. `.nobridge` marker file disables Bridge and `brg enable` warns about it
+    (repo / ".nobridge").write_text("", encoding="utf-8")
+    assert resolve_config(cwd=nested, env=env).disabled is True
+    assert resolve_config(cwd=nested, env=env).disabled_source == "marker"
+    out_ena_warn = NonTTYBuffer()
+    assert run_cli(["enable", "--json"], cwd=repo, env=env, stdout_stream=out_ena_warn) == EXIT_OK
+    assert "markerWarning" in json.loads(out_ena_warn.getvalue())
+    (repo / ".nobridge").unlink()
+
+    # 4. `BRIDGE_DISABLED=1` env disables Bridge
+    env_dis = {**env, "BRIDGE_DISABLED": "1"}
+    assert resolve_config(cwd=repo, env=env_dis).disabled is True
+    assert resolve_config(cwd=repo, env=env_dis).disabled_source == "env"
+
+    # 5. `brg disable --project` writes .bridge/bridge.json without flipping unbound repo to WORK
+    out_proj = NonTTYBuffer()
+    assert run_cli(["disable", "--project", "--json"], cwd=repo, env=env, stdout_stream=out_proj) == EXIT_OK
+    proj_cfg_data = json.loads((repo / ".bridge" / "bridge.json").read_text(encoding="utf-8"))
+    assert proj_cfg_data == {"disabled": True}
+    resolved_proj = resolve_config(cwd=repo, env=env)
+    assert resolved_proj.disabled is True
+    assert resolved_proj.disabled_source == "project"
+    assert resolved_proj.is_work_context is False
+
+    out_proj_ena = NonTTYBuffer()
+    assert run_cli(["enable", "--json"], cwd=repo, env=env, stdout_stream=out_proj_ena) == EXIT_OK
+    assert json.loads(out_proj_ena.getvalue())["disabled"] is False
+
+
+def test_savepoint_disable_enable_status_local_global_project_and_env(tmp_path: Path) -> None:
+    """Verify `brg savepoint disable|enable|status` (and `snapshot` alias) across local, global, project, and env scopes."""
+    repo_a = tmp_path / "repo_a"
+    repo_b = tmp_path / "repo_b"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    (repo_a / "locked.cfg").write_text("LOCKED=1\n", encoding="utf-8")
+    env = {"BRIDGE_CREDENTIALS_PATH": str(tmp_path / "creds.json")}
+
+    assert run_cli(["freeze", "locked.cfg"], cwd=repo_a, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    assert run_cli(["savepoint", "create", "--label", "seed", "--json"], cwd=repo_a, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+
+    # 1. `brg snapshot disable --prune` disables auto-snapshots for repo_a and wipes existing snapshots
+    out_dis = NonTTYBuffer()
+    assert run_cli(["snapshot", "disable", "--prune", "--json"], cwd=repo_a, env=env, stdout_stream=out_dis) == EXIT_OK
+    dis_data = json.loads(out_dis.getvalue())
+    assert dis_data["snapshotsEnabled"] is False
+    assert dis_data["disabledSource"] == "credentials:path"
+    assert dis_data["pruned"]["deletedSnapshots"] == 1
+    assert not resolve_config(cwd=repo_a, env=env).snapshots_path.exists()
+
+    # Guard skips auto-snapshot on safe edits/bash, but STILL blocks frozen files and destructive bash!
+    in_safe = io.StringIO(json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(repo_a / "src" / "app.py")}}))
+    assert run_cli(["guard"], cwd=repo_a, env=env, stdin_stream=in_safe, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    assert not resolve_config(cwd=repo_a, env=env).snapshots_path.exists()
+
+    in_frozen = io.StringIO(json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(repo_a / "locked.cfg")}}))
+    assert run_cli(["guard"], cwd=repo_a, env=env, stdin_stream=in_frozen, stdout_stream=NonTTYBuffer()) == EXIT_CONCURRENCY_BLOCK
+
+    in_destr = io.StringIO(json.dumps({"tool_name": "Bash", "tool_input": {"command": "git reset --hard HEAD"}}))
+    assert run_cli(["guard"], cwd=repo_a, env=env, stdin_stream=in_destr, stdout_stream=NonTTYBuffer()) == EXIT_CONCURRENCY_BLOCK
+
+    # Status bar shows `snaps:off`
+    out_sb = NonTTYBuffer()
+    assert run_cli(["status-bar", "--text"], cwd=repo_a, env=env, stdout_stream=out_sb) == EXIT_OK
+    assert "snaps:off" in out_sb.getvalue()
+
+    # 2. `brg savepoint disable --global` disables everywhere; `brg savepoint enable` in repo_a overrides global
+    assert run_cli(["savepoint", "disable", "--global", "--json"], cwd=repo_a, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    assert resolve_config(cwd=repo_b, env=env).snapshots_enabled is False
+    assert resolve_config(cwd=repo_b, env=env).snapshots_disabled_source == "credentials:global"
+
+    assert run_cli(["savepoint", "enable", "--json"], cwd=repo_a, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    assert resolve_config(cwd=repo_a, env=env).snapshots_enabled is True
+    assert resolve_config(cwd=repo_b, env=env).snapshots_enabled is False
+
+    out_status = NonTTYBuffer()
+    assert run_cli(["savepoint", "status", "--json"], cwd=repo_a, env=env, stdout_stream=out_status) == EXIT_OK
+    st_payload = json.loads(out_status.getvalue())
+    assert st_payload["snapshotsEnabled"] is True
+    assert st_payload["globalEnabled"] is False
+    assert str(repo_a.resolve()) in st_payload["enabledPaths"]
+
+    # Re-enable globally for subsequent checks
+    assert run_cli(["savepoint", "enable", "--global", "--json"], cwd=repo_a, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+
+    # 3. `brg savepoint disable --project` writes `.bridge/bridge.json` without turning unbound repo into WORK
+    out_proj = NonTTYBuffer()
+    assert run_cli(["savepoint", "disable", "--project", "--json"], cwd=repo_b, env=env, stdout_stream=out_proj) == EXIT_OK
+    assert json.loads((repo_b / ".bridge" / "bridge.json").read_text(encoding="utf-8")) == {"snapshots": False}
+    cfg_b = resolve_config(cwd=repo_b, env=env)
+    assert cfg_b.snapshots_enabled is False
+    assert cfg_b.snapshots_disabled_source == "project"
+    assert cfg_b.is_work_context is False
+
+    # 4. Env overrides: BRIDGE_SNAPSHOTS=0, BRIDGE_SAVEPOINTS=0, BRIDGE_MAX_SNAPSHOTS=0
+    for env_override in (
+        {"BRIDGE_SNAPSHOTS": "0"},
+        {"BRIDGE_SAVEPOINTS": "false"},
+        {"BRIDGE_MAX_SNAPSHOTS": "0"},
+    ):
+        cfg_env = resolve_config(cwd=repo_a, env={**env, **env_override})
+        assert cfg_env.snapshots_enabled is False
+
+
+def test_auto_guard_skips_oversized_modified_tracked_files_in_git_repo(tmp_path: Path) -> None:
+    """Verify auto-guard skips modified tracked files exceeding size cap while still snapshotting small tracked files."""
+    _init_git_repo(tmp_path)
+    small_file = tmp_path / "src" / "app.py"
+    big_file = tmp_path / "big.bin"
+    big_file.write_bytes(b"A" * 4096)
+    subprocess.run(["git", "add", "big.bin"], cwd=str(tmp_path), capture_output=True, check=True)
+    subprocess.run(["git", "commit", "-m", "track big.bin"], cwd=str(tmp_path), capture_output=True, check=True)
+
+    # Modify both small tracked file and oversized tracked file
+    small_file.write_text("VALUE = 42\n", encoding="utf-8")
+    big_file.write_bytes(b"B" * 4096)
+
+    env = {
+        "BRIDGE_CREDENTIALS_PATH": str(tmp_path / "creds.json"),
+        "BRIDGE_MAX_SNAPSHOT_FILE_BYTES": "2048",
+    }
+    in_ev = io.StringIO(json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(small_file)}}))
+    out_ev = NonTTYBuffer()
+    assert run_cli(["guard"], cwd=tmp_path, env=env, stdin_stream=in_ev, stdout_stream=out_ev) == EXIT_OK
+
+    snaps = json.loads(resolve_config(cwd=tmp_path, env=env).snapshots_path.read_text(encoding="utf-8"))["snapshots"]
+    assert len(snaps) == 1
+    snap = snaps[0]
+    assert "big.bin" in snap.get("skippedLargeFiles", [])
+
+    tree_sha = snap["treeSha"]
+    small_blob = subprocess.run(
+        ["git", "show", f"{tree_sha}:src/app.py"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=True,
+    )
+    assert small_blob.stdout == "VALUE = 42\n"
+
+    big_blob = subprocess.run(
+        ["git", "show", f"{tree_sha}:big.bin"],
+        cwd=str(tmp_path),
+        capture_output=True,
+        check=True,
+    )
+    assert big_blob.stdout == b"A" * 4096
+
+
+def test_auto_guard_non_git_bounded_walk_bails_out_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify non-Git bound workspace bails out cleanly during auto-guard when file count exceeds cap."""
+    folder = tmp_path / "bound_non_git"
+    folder.mkdir()
+    (folder / ".bridge").mkdir()
+    (folder / ".bridge" / "bridge.json").write_text(
+        json.dumps({"organizationId": "org_test", "projectName": "Media"}),
+        encoding="utf-8",
+    )
+    for idx in range(10):
+        (folder / f"item_{idx}.txt").write_text(f"payload {idx}\n", encoding="utf-8")
+
+    monkeypatch.setattr(safety_mod, "MAX_AUTO_NON_GIT_FILES", 5)
+    env = {"BRIDGE_CREDENTIALS_PATH": str(tmp_path / "creds.json")}
+    in_ev = io.StringIO(json.dumps({"tool_name": "Edit", "tool_input": {"file_path": str(folder / "item_0.txt")}}))
+    out_ev = NonTTYBuffer()
+    assert run_cli(["guard"], cwd=folder, env=env, stdin_stream=in_ev, stdout_stream=out_ev) == EXIT_OK
+    assert json.loads(out_ev.getvalue()) == {}
+    assert not resolve_config(cwd=folder, env=env).snapshots_path.exists()

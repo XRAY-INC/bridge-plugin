@@ -329,6 +329,18 @@ def render_status_bar(
     force: bool = False,
 ) -> dict[str, Any]:
     """Render the modular Bridge turn status bar and return both structured telemetry and the formatted line."""
+    if config.disabled and not force:
+        return {
+            "ok": True,
+            "enabled": False,
+            "disabled": True,
+            "disabledSource": config.disabled_source,
+            "snapshotsEnabled": False,
+            "workContext": False,
+            "statusBar": "",
+            "line": "",
+        }
+
     sb_cfg = get_status_bar_config(config)
     segs = sb_cfg.get("segments", {s: True for s in ALL_STATUS_SEGMENTS})
     enabled = bool(sb_cfg.get("enabled", True))
@@ -438,9 +450,13 @@ def render_status_bar(
     bound_task_id = branch_state.get("taskId")
     active_claims = load_local_claims(config)
     try:
-        from .safety import load_frozen_globs, load_snapshots
+        from .safety import _read_snapshots_json, load_frozen_globs, load_snapshots
 
-        snapshots = load_snapshots(config)
+        snapshots = (
+            _read_snapshots_json(config.snapshots_path)
+            if (config.disabled or not config.snapshots_enabled)
+            else load_snapshots(config)
+        )
         frozen_globs = load_frozen_globs(config)
     except Exception:
         snapshots = []
@@ -496,7 +512,9 @@ def render_status_bar(
             parts.append("leases:0")
 
     if segs.get("savepoints", True):
-        if latest_savepoint:
+        if not config.snapshots_enabled:
+            parts.append("snaps:off")
+        elif latest_savepoint:
             parts.append(f"snaps:{len(snapshots)} ({latest_savepoint})")
         else:
             parts.append(f"snaps:{len(snapshots)}")
@@ -517,6 +535,9 @@ def render_status_bar(
     return {
         "ok": True,
         "enabled": enabled,
+        "disabled": config.disabled,
+        "disabledSource": config.disabled_source,
+        "snapshotsEnabled": config.snapshots_enabled,
         "workContext": work_bound,
         "authenticated": has_token,
         "modeBadge": mode_badge,

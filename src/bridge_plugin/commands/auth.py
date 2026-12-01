@@ -803,11 +803,15 @@ def handle_status(
     local_claims = load_local_claims(config)
     spooled_items = client.read_spool()
 
-    from .safety import load_frozen_globs, load_snapshots
+    from .safety import _read_snapshots_json, load_frozen_globs, load_snapshots
     from .statusbar import format_status_bar_line, is_work_context
 
     frozen_globs = load_frozen_globs(config)
-    snapshots = load_snapshots(config)
+    snapshots = (
+        _read_snapshots_json(config.snapshots_path)
+        if (config.disabled or not config.snapshots_enabled)
+        else load_snapshots(config)
+    )
     sb_line = format_status_bar_line(config)
     work_bound = is_work_context(config)
     has_org_instructions = config.org_instructions_md_path.is_file()
@@ -815,6 +819,10 @@ def handle_status(
     payload = {
         "ok": True,
         "plugin": "bridge",
+        "disabled": config.disabled,
+        "disabledSource": config.disabled_source,
+        "snapshotsEnabled": config.snapshots_enabled,
+        "snapshotsDisabledSource": config.snapshots_disabled_source,
         "workContext": work_bound,
         "organizationId": config.organization_id,
         "agencyOrganizationId": config.agency_organization_id,
@@ -847,6 +855,11 @@ def handle_status(
 
     human_lines = [
         "Bridge Workspace Status",
+        *(
+            [f"  Disabled     : YES ({config.disabled_source or 'disabled'})"]
+            if config.disabled
+            else []
+        ),
         f"  Scope        : {'WORK (' + str(config.client_name or config.project_name or config.organization_id) + ')' if work_bound else 'LOCAL (unbound / personal — telemetry stays local)'}",
         f"  Organization : {config.organization_id or '(from API key)'}",
         *(
@@ -886,7 +899,7 @@ def handle_status(
         f"  Scope Claims : {len(local_claims)} active",
         f"  Frozen Files : {len(frozen_globs)} pattern(s)"
         + (f" ({', '.join(frozen_globs[:3])})" if frozen_globs else ""),
-        f"  Savepoints   : {len(snapshots)} local",
+        f"  Savepoints   : {'DISABLED (' + str(config.snapshots_disabled_source) + ')' if not config.snapshots_enabled else f'{len(snapshots)} local'}",
         f"  Offline Spool: {len(spooled_items)} queued",
         *([f"\n{sb_line}"] if sb_line else []),
     ]

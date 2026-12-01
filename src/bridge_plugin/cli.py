@@ -49,6 +49,8 @@ from .commands.memory import (
     handle_scratchpad_write,
 )
 from .commands.safety import (
+    handle_disable,
+    handle_enable,
     handle_freeze,
     handle_guard,
     handle_rollback,
@@ -687,8 +689,48 @@ def build_parser() -> argparse.ArgumentParser:
             sp_prune.add_argument("--all", action="store_true", default=False, help="Delete all local savepoints and run aggressive Git GC.")
             sp_prune.add_argument("--scan", default=None, help="Scan a parent directory (e.g. ~/Documents/Code) and prune all child workspaces.")
             sp_prune.add_argument("--json", action="store_true", default=False)
+        sp_disable = savepoint_sub.add_parser(
+            "disable",
+            help="Disable automatic Bridge snapshots globally, per-project, or in project config.",
+        )
+        sp_disable.add_argument("path", nargs="?", help="Optional workspace path (defaults to current workspace).")
+        sp_disable.add_argument("--global", dest="global_scope", action="store_true", default=False, help="Disable auto-snapshots globally in ~/.config/bridge/credentials.json.")
+        sp_disable.add_argument("--project", action="store_true", default=False, help="Persist snapshots=false in .bridge/bridge.json.")
+        sp_disable.add_argument("--prune", action="store_true", default=False, help="Also prune all existing snapshots and run Git GC.")
+        sp_disable.add_argument("--json", action="store_true", default=False)
+        sp_enable = savepoint_sub.add_parser(
+            "enable",
+            help="Re-enable automatic Bridge snapshots globally, per-project, or in project config.",
+        )
+        sp_enable.add_argument("path", nargs="?", help="Optional workspace path (defaults to current workspace).")
+        sp_enable.add_argument("--global", dest="global_scope", action="store_true", default=False, help="Enable auto-snapshots globally in ~/.config/bridge/credentials.json.")
+        sp_enable.add_argument("--project", action="store_true", default=False, help="Persist snapshots=true in .bridge/bridge.json.")
+        sp_enable.add_argument("--json", action="store_true", default=False)
+        sp_status = savepoint_sub.add_parser(
+            "status",
+            help="Show effective snapshot enablement, limits, and opt-out paths.",
+        )
+        sp_status.add_argument("--json", action="store_true", default=False)
         savepoint_p.add_argument("--label", "-m", default="manual", help="Savepoint label when called directly.")
         savepoint_p.add_argument("--json", action="store_true", default=False)
+
+    disable_p = subparsers.add_parser(
+        "disable",
+        help="Disable Bridge guard, auto-snapshots, and status bar for this directory (or --project).",
+    )
+    disable_p.add_argument("path", nargs="?", help="Optional workspace path (defaults to current workspace).")
+    disable_p.add_argument("--project", action="store_true", default=False, help="Write disabled=true to .bridge/bridge.json instead of ~/.config/bridge/credentials.json.")
+    disable_p.add_argument("--list", action="store_true", default=False, help="List all disabled paths.")
+    disable_p.add_argument("--prune", action="store_true", default=False, help="Also prune all existing snapshots and run Git GC.")
+    disable_p.add_argument("--json", action="store_true", default=False)
+
+    enable_p = subparsers.add_parser(
+        "enable",
+        help="Re-enable Bridge for a previously disabled directory or project.",
+    )
+    enable_p.add_argument("path", nargs="?", help="Optional workspace path (defaults to current workspace).")
+    enable_p.add_argument("--project", action="store_true", default=False, help="Set disabled=false in .bridge/bridge.json.")
+    enable_p.add_argument("--json", action="store_true", default=False)
 
     undo_p = subparsers.add_parser("undo", help="Rewind working tree & index to the most recent savepoint (rescuing untracked files).")
     undo_p.add_argument("--dry-run", action="store_true", default=False, help="Preview files to restore/rescue without modifying the workspace.")
@@ -1064,6 +1106,12 @@ def run_cli(
 
     if cmd in ("savepoint", "snapshot"):
         return handle_savepoint(args, config, force_json=force_json, stdout_stream=stdout_stream)
+
+    if cmd == "disable":
+        return handle_disable(args, config, force_json=force_json, stdout_stream=stdout_stream)
+
+    if cmd == "enable":
+        return handle_enable(args, config, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "undo":
         return handle_undo(args, config, force_json=force_json, stdout_stream=stdout_stream)

@@ -19,7 +19,16 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
-from ..config import BridgeConfig, load_local_claims, resolve_config
+from ..config import (
+    BridgeConfig,
+    _find_nobridge_marker,
+    load_local_claims,
+    load_user_credentials,
+    resolve_config,
+    save_disabled_path,
+    save_snapshots_config,
+    update_project_config_fields,
+)
 from ..runtime import (
     EXIT_CONCURRENCY_BLOCK,
     EXIT_CONFIG_MISSING,
@@ -67,7 +76,8 @@ EXCLUDED_BACKUP_DIRS = {
     ".gemini",
 }
 
-MAX_BACKUP_FILE_BYTES = 5 * 1024 * 1024  # 5 MB per file in non-Git / untracked snapshots
+MAX_BACKUP_FILE_BYTES = 5 * 1024 * 1024  # 5 MB per file in non-Git / untracked / auto-guard snapshots
+MAX_AUTO_NON_GIT_FILES = 5000  # Bail out cleanly on massive non-Git workspaces during auto-guard
 GUARD_SAVEPOINT_BUDGET_SECONDS = 4.0  # Stay safely below 10s PreToolUse hook timeout on slow/SMB mounts
 GUARD_FAST_UNTRACKED_THRESHOLD = 25  # Use stat-based digest for auto-guard when untracked count is high
 DEFAULT_MAX_SNAPSHOTS = 25
@@ -302,6 +312,42 @@ def _get_max_snapshots(config: BridgeConfig) -> int:
         except ValueError:
             pass
     return DEFAULT_MAX_SNAPSHOTS
+
+
+def _get_max_snapshot_file_bytes(config: BridgeConfig) -> int:
+    """Return max per-file byte limit for auto-snapshots (BRIDGE_MAX_SNAPSHOT_FILE_BYTES / _MB, default 5 MB)."""
+    raw_bytes = str(config.env.get("BRIDGE_MAX_SNAPSHOT_FILE_BYTES", "") or "").strip()
+    if raw_bytes:
+        try:
+            return max(1024, int(raw_bytes))
+        except ValueError:
+            pass
+    raw_mb = str(config.env.get("BRIDGE_MAX_SNAPSHOT_FILE_MB", "") or "").strip()
+    if raw_mb:
+        try:
+            return max(1024, int(float(raw_mb) * 1024 * 1024))
+        except ValueError:
+            pass
+    return MAX_BACKUP_FILE_BYTES
+
+
+def _list_modified_tracked_files(root: Path, *, timeout: int = 4) -> list[str] | None:
+    """Return relative paths of modified tracked files in a Git repo, or None if git diff fails."""
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--name-only"],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=timeout,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return sorted({line.strip() for line in proc.stdout.splitlines() if line.strip()})
+    except Exception:
+        return None
 
 
 def _is_auto_guard_record(snap: dict[str, Any]) -> bool:
@@ -591,6 +637,7 @@ def _store_dir_blobs(
     *,
     deadline: float | None = None,
     max_total_bytes: int | None = None,
+    max_file_bytes: int = MAX_BACKUP_FILE_BYTES,
 ) -> tuple[list[str], dict[str, str]]:
     """Store files into content-addressed SHA-256 blobs under blobs_dir (deduplicated across savepoints)."""
     saved_files: list[str] = []
@@ -604,7 +651,7 @@ def _store_dir_blobs(
             if not src.is_file() or src.is_symlink():
                 continue
             st_size = src.stat().st_size
-            if st_size > MAX_BACKUP_FILE_BYTES:
+            if st_size > max_file_bytes:
                 continue
             if max_total_bytes is not None and saved_files and (total_bytes + st_size > max_total_bytes):
                 break
@@ -1047,22 +1094,41 @@ def _list_untracked_files(root: Path) -> list[str]:
         return []
 
 
-def _iter_non_git_workspace_files(root: Path) -> list[str]:
-    """Return relative paths of files in a non-Git workspace folder."""
+def _iter_non_git_workspace_files_bounded(
+    root: Path,
+    *,
+    max_file_bytes: int = MAX_BACKUP_FILE_BYTES,
+    deadline: float | None = None,
+    max_files: int | None = None,
+) -> tuple[list[str], bool]:
+    """Return (relative_paths, truncated) for files in a non-Git workspace folder."""
     results: list[str] = []
+    scanned = 0
     for dirpath, dirnames, filenames in os.walk(root):
+        if deadline is not None and time.monotonic() >= deadline:
+            return (sorted(results), True)
         dirnames[:] = [d for d in dirnames if d not in EXCLUDED_BACKUP_DIRS]
         rel_dir = Path(dirpath).relative_to(root)
         for fn in filenames:
+            if deadline is not None and time.monotonic() >= deadline:
+                return (sorted(results), True)
+            if max_files is not None and scanned >= max_files:
+                return (sorted(results), True)
+            scanned += 1
             rel_file = (rel_dir / fn) if str(rel_dir) != "." else Path(fn)
             full_path = root / rel_file
             try:
                 if full_path.is_file() and not full_path.is_symlink():
-                    if full_path.stat().st_size <= MAX_BACKUP_FILE_BYTES:
+                    if full_path.stat().st_size <= max_file_bytes:
                         results.append(str(rel_file).replace("\\", "/"))
             except Exception:
                 continue
-    return sorted(results)
+    return (sorted(results), False)
+
+
+def _iter_non_git_workspace_files(root: Path) -> list[str]:
+    """Return relative paths of files in a non-Git workspace folder."""
+    return _iter_non_git_workspace_files_bounded(root)[0]
 
 
 def _compute_files_digest(
@@ -1071,6 +1137,7 @@ def _compute_files_digest(
     *,
     stat_only: bool = False,
     deadline: float | None = None,
+    max_file_bytes: int = MAX_BACKUP_FILE_BYTES,
 ) -> str:
     """Compute a deterministic SHA-256 digest over relative file paths and contents (or stat metadata when bounded)."""
     h = hashlib.sha256()
@@ -1080,7 +1147,7 @@ def _compute_files_digest(
         fp = root / rel
         try:
             st = fp.stat()
-            if fp.is_file() and st.st_size <= MAX_BACKUP_FILE_BYTES:
+            if fp.is_file() and st.st_size <= max_file_bytes:
                 if stat_only or (deadline is not None and time.monotonic() >= deadline):
                     used_stat_mode = True
                     h.update(f"stat:{st.st_size}:{st.st_mtime_ns}".encode("ascii"))
@@ -1107,6 +1174,7 @@ def create_savepoint_record(
     existing = load_snapshots(config)
     git_timeout = 4 if auto_guard else 15
     deadline = (time.monotonic() + GUARD_SAVEPOINT_BUDGET_SECONDS) if auto_guard else None
+    max_file_bytes = _get_max_snapshot_file_bytes(config)
 
     if _is_git_repo(root):
         branch = detect_git_branch(cwd=root, env=config.env)
@@ -1124,7 +1192,34 @@ def create_savepoint_record(
         )
         index_tree_sha = real_tree_proc.stdout.strip() if real_tree_proc.returncode == 0 else None
 
-        # Use a temporary GIT_INDEX_FILE to stage all tracked working-tree modifications without touching .git/index
+        skipped_large_tracked: list[str] = []
+        stageable_tracked: list[str] = []
+        selective_staging = False
+        if auto_guard:
+            modified_tracked = _list_modified_tracked_files(root, timeout=git_timeout)
+            if modified_tracked is not None:
+                stageable_bytes = 0
+                for rel in modified_tracked:
+                    fp = root / rel
+                    if not fp.exists() or fp.is_symlink():
+                        stageable_tracked.append(rel)
+                        continue
+                    if fp.is_file():
+                        try:
+                            st_size = fp.stat().st_size
+                        except OSError:
+                            continue
+                        if st_size > max_file_bytes or (
+                            stageable_tracked and (stageable_bytes + st_size > MAX_AUTO_UNTRACKED_TOTAL_BYTES)
+                        ):
+                            skipped_large_tracked.append(rel)
+                        else:
+                            stageable_tracked.append(rel)
+                            stageable_bytes += st_size
+                if skipped_large_tracked:
+                    selective_staging = True
+
+        # Use a temporary GIT_INDEX_FILE to stage tracked working-tree modifications without touching .git/index
         with tempfile.NamedTemporaryFile(prefix="bridge_idx_", delete=False) as tmp_idx:
             tmp_index_path = Path(tmp_idx.name)
         try:
@@ -1149,16 +1244,30 @@ def create_savepoint_record(
                 tmp_index_path.unlink(missing_ok=True)
 
             git_env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index_path)}
-            subprocess.run(
-                ["git", "add", "-u"],
-                cwd=str(root),
-                env=git_env,
-                capture_output=True,
-                text=True,
-                errors="replace",
-                timeout=git_timeout,
-                check=False,
-            )
+            if selective_staging:
+                for idx in range(0, len(stageable_tracked), 100):
+                    batch = stageable_tracked[idx : idx + 100]
+                    subprocess.run(
+                        ["git", "add", "-u", "--", *batch],
+                        cwd=str(root),
+                        env=git_env,
+                        capture_output=True,
+                        text=True,
+                        errors="replace",
+                        timeout=git_timeout,
+                        check=False,
+                    )
+            else:
+                subprocess.run(
+                    ["git", "add", "-u"],
+                    cwd=str(root),
+                    env=git_env,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=git_timeout,
+                    check=False,
+                )
             wt_tree_proc = subprocess.run(
                 ["git", "write-tree"],
                 cwd=str(root),
@@ -1180,6 +1289,7 @@ def create_savepoint_record(
             untracked_files,
             stat_only=stat_only_untracked,
             deadline=deadline,
+            max_file_bytes=max_file_bytes,
         )
         fingerprint = f"git:{head_sha or 'none'}:{index_tree_sha or 'none'}:{worktree_tree_sha}:{untracked_digest}"
 
@@ -1188,6 +1298,7 @@ def create_savepoint_record(
 
         # Select untracked files within per-file (and for auto_guard, total) size budgets
         saved_untracked: list[str] = []
+        skipped_large_untracked: list[str] = []
         total_untracked_bytes = 0
         for rel in untracked_files:
             if deadline is not None and time.monotonic() >= deadline:
@@ -1197,7 +1308,8 @@ def create_savepoint_record(
                 if not src.is_file() or src.is_symlink():
                     continue
                 st_size = src.stat().st_size
-                if st_size > MAX_BACKUP_FILE_BYTES:
+                if st_size > max_file_bytes:
+                    skipped_large_untracked.append(rel)
                     continue
                 if auto_guard and saved_untracked and (total_untracked_bytes + st_size > MAX_AUTO_UNTRACKED_TOTAL_BYTES):
                     break
@@ -1223,6 +1335,7 @@ def create_savepoint_record(
             git_timeout=git_timeout,
         )
 
+        skipped_large_files = [*skipped_large_tracked, *skipped_large_untracked]
         record: dict[str, Any] = {
             "id": snap_id,
             "kind": "git",
@@ -1240,14 +1353,33 @@ def create_savepoint_record(
             "createdAt": now.isoformat(),
             "deduplicated": False,
         }
+        if skipped_large_files:
+            record["skippedLargeFiles"] = skipped_large_files
     else:
-        rel_files = _iter_non_git_workspace_files(root)
+        if auto_guard:
+            rel_files, truncated = _iter_non_git_workspace_files_bounded(
+                root,
+                max_file_bytes=max_file_bytes,
+                deadline=deadline,
+                max_files=MAX_AUTO_NON_GIT_FILES,
+            )
+            if truncated:
+                return {
+                    "id": None,
+                    "kind": "directory",
+                    "skipped": True,
+                    "reason": "workspace_too_large_or_slow",
+                    "deduplicated": False,
+                }
+        else:
+            rel_files, _ = _iter_non_git_workspace_files_bounded(root, max_file_bytes=max_file_bytes)
         stat_only_dir = auto_guard and len(rel_files) > GUARD_FAST_UNTRACKED_THRESHOLD
         digest = _compute_files_digest(
             root,
             rel_files,
             stat_only=stat_only_dir,
             deadline=deadline,
+            max_file_bytes=max_file_bytes,
         )
         fingerprint = f"dir:{digest}"
         if allow_dedup and existing and existing[0].get("fingerprint") == fingerprint:
@@ -1259,6 +1391,7 @@ def create_savepoint_record(
             config.snapshots_dir / "blobs",
             deadline=deadline,
             max_total_bytes=MAX_AUTO_UNTRACKED_TOTAL_BYTES if auto_guard else None,
+            max_file_bytes=max_file_bytes,
         )
 
         record = {
@@ -1718,6 +1851,130 @@ def handle_savepoint(
         )
         return EXIT_OK
 
+    if sub in ("disable", "enable", "status"):
+        creds_env = {"BRIDGE_CREDENTIALS_PATH": str(config.credentials_path)} if config.credentials_path else config.env
+        raw_path = getattr(args, "path", None)
+        target_dir = Path(str(raw_path)).expanduser().resolve() if raw_path else config.workspace_root.resolve()
+        target_cfg = resolve_config(cwd=target_dir, env=config.env)
+
+        if sub == "status":
+            creds = load_user_credentials(env=creds_env)
+            raw_snaps = creds.get("snapshots")
+            if isinstance(raw_snaps, bool):
+                global_enabled = raw_snaps
+                disabled_paths: list[str] = []
+                enabled_paths: list[str] = []
+            elif isinstance(raw_snaps, dict):
+                global_enabled = bool(raw_snaps.get("enabled", True))
+                disabled_paths = [str(p) for p in (raw_snaps.get("disabledPaths") or []) if isinstance(p, str)]
+                enabled_paths = [str(p) for p in (raw_snaps.get("enabledPaths") or []) if isinstance(p, str)]
+            else:
+                global_enabled = True
+                disabled_paths = []
+                enabled_paths = []
+            max_snaps = _get_max_snapshots(target_cfg)
+            max_file_bytes = _get_max_snapshot_file_bytes(target_cfg)
+            payload = {
+                "ok": True,
+                "workspace": str(target_cfg.workspace_root),
+                "snapshotsEnabled": target_cfg.snapshots_enabled,
+                "disabledSource": target_cfg.snapshots_disabled_source,
+                "bridgeDisabled": target_cfg.disabled,
+                "globalEnabled": global_enabled,
+                "disabledPaths": disabled_paths,
+                "enabledPaths": enabled_paths,
+                "maxSnapshots": max_snaps,
+                "maxFileBytes": max_file_bytes,
+            }
+            state_word = "ENABLED" if target_cfg.snapshots_enabled else f"DISABLED ({target_cfg.snapshots_disabled_source})"
+            human_lines = [
+                f"Bridge Snapshots: {state_word}",
+                f"  Workspace     : {target_cfg.workspace_root}",
+                f"  Global Default: {'enabled' if global_enabled else 'disabled'}",
+                f"  Max Snapshots : {max_snaps}",
+                f"  Max File Size : {_format_bytes_human(max_file_bytes)}",
+                f"  Disabled Paths: {len(disabled_paths)}",
+                f"  Enabled Paths : {len(enabled_paths)}",
+            ]
+            emit_output(payload, human_lines, force_json=force_json, stdout_stream=stdout_stream)
+            return EXIT_OK
+
+        is_global = bool(getattr(args, "global_scope", False))
+        is_project = bool(getattr(args, "project", False))
+        want_enabled = sub == "enable"
+        prune_flag = bool(getattr(args, "prune", False)) and not want_enabled
+
+        if is_global and is_project:
+            emit_output(
+                {
+                    "ok": False,
+                    "error": "CONFLICTING_SCOPE_FLAGS",
+                    "message": "Pass either --global or --project, not both.",
+                },
+                "Error: Pass either --global or --project, not both.",
+                force_json=force_json,
+                stdout_stream=stdout_stream,
+            )
+            return EXIT_ERROR
+
+        updated_path: str | None = None
+        scope_label = "path"
+        if is_global:
+            scope_label = "global"
+            res = save_snapshots_config(global_enabled=want_enabled, env=creds_env)
+            updated_path = res["path"]
+        elif is_project:
+            scope_label = "project"
+            cfg_written = update_project_config_fields(
+                target_dir,
+                {"snapshots": want_enabled},
+                existing_config_path=target_cfg.config_path,
+            )
+            updated_path = str(cfg_written)
+        else:
+            res = save_snapshots_config(target_path=target_dir, path_enabled=want_enabled, env=creds_env)
+            updated_path = res["path"]
+            if want_enabled and target_cfg.config_path and target_cfg.config_path.is_file():
+                try:
+                    raw_proj = json.loads(target_cfg.config_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_proj, dict) and raw_proj.get("snapshots") is False:
+                        update_project_config_fields(
+                            target_dir,
+                            {"snapshots": True},
+                            existing_config_path=target_cfg.config_path,
+                        )
+                except Exception:
+                    pass
+
+        prune_stats: dict[str, Any] | None = None
+        if prune_flag:
+            prune_stats = prune_snapshots(target_cfg, keep=0, aggressive_gc=True, allow_gc=True)
+
+        refreshed = resolve_config(cwd=target_dir, env=config.env)
+        payload = {
+            "ok": True,
+            "scope": scope_label,
+            "workspace": str(target_dir),
+            "snapshotsEnabled": refreshed.snapshots_enabled,
+            "disabledSource": refreshed.snapshots_disabled_source,
+            "updatedPath": updated_path,
+        }
+        if prune_stats is not None:
+            payload["pruned"] = prune_stats
+
+        action_word = "ENABLED" if want_enabled else "DISABLED"
+        human_lines = [
+            f"Bridge auto-snapshots {action_word} ({scope_label}: {target_dir if scope_label != 'global' else 'all workspaces'}).",
+            f"  Config: {updated_path}",
+        ]
+        if prune_stats is not None:
+            human_lines.append(
+                f"  Pruned existing snapshots: reclaimed {prune_stats['reclaimedHuman']} "
+                f"({prune_stats['deletedGitRefs']} Git ref(s), {prune_stats['deletedBlobs']} cache blob(s))."
+            )
+        emit_output(payload, human_lines, force_json=force_json, stdout_stream=stdout_stream)
+        return EXIT_OK
+
     label = str(getattr(args, "label", None) or "manual").strip()
     record = create_savepoint_record(config, label=label, allow_dedup=False)
     from .statusbar import format_status_bar_line
@@ -1818,6 +2075,155 @@ def handle_rollback(
     )
     emit_output(payload, human, force_json=force_json, stdout_stream=stdout_stream)
     return code
+
+
+def handle_disable(
+    args: Any,
+    config: BridgeConfig,
+    *,
+    force_json: bool = False,
+    stdout_stream: Any = None,
+) -> int:
+    """Disable Bridge guard, auto-snapshots, and status bar for a workspace path or project."""
+    creds_env = {"BRIDGE_CREDENTIALS_PATH": str(config.credentials_path)} if config.credentials_path else config.env
+    if bool(getattr(args, "list", False)):
+        creds = load_user_credentials(env=creds_env)
+        disabled_paths = [str(p) for p in (creds.get("disabledPaths") or []) if isinstance(p, str)]
+        payload = {
+            "ok": True,
+            "workspace": str(config.workspace_root),
+            "disabled": config.disabled,
+            "disabledSource": config.disabled_source,
+            "snapshotsEnabled": config.snapshots_enabled,
+            "disabledPaths": disabled_paths,
+            "count": len(disabled_paths),
+        }
+        if disabled_paths:
+            rows = [[idx + 1, p] for idx, p in enumerate(disabled_paths)]
+            human: str | list[str] = [
+                format_table(["#", "DISABLED_PATH"], rows),
+                f"Current workspace ({config.workspace_root}): {'DISABLED (' + str(config.disabled_source) + ')' if config.disabled else 'ACTIVE'}",
+            ]
+        else:
+            human = [
+                "No disabled paths recorded in credentials.",
+                f"Current workspace ({config.workspace_root}): {'DISABLED (' + str(config.disabled_source) + ')' if config.disabled else 'ACTIVE'}",
+            ]
+        emit_output(payload, human, force_json=force_json, stdout_stream=stdout_stream)
+        return EXIT_OK
+
+    raw_path = getattr(args, "path", None)
+    target_dir = Path(str(raw_path)).expanduser().resolve() if raw_path else config.workspace_root.resolve()
+    target_cfg = resolve_config(cwd=target_dir, env=config.env)
+    is_project = bool(getattr(args, "project", False))
+    prune_flag = bool(getattr(args, "prune", False))
+
+    if is_project:
+        cfg_written = update_project_config_fields(
+            target_dir,
+            {"disabled": True},
+            existing_config_path=target_cfg.config_path,
+        )
+        updated_path = str(cfg_written)
+        scope_label = "project"
+    else:
+        res = save_disabled_path(target_dir, disable=True, env=creds_env)
+        updated_path = res["path"]
+        scope_label = "credentials"
+
+    prune_stats: dict[str, Any] | None = None
+    if prune_flag:
+        prune_stats = prune_snapshots(target_cfg, keep=0, aggressive_gc=True, allow_gc=True)
+
+    refreshed = resolve_config(cwd=target_dir, env=config.env)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "scope": scope_label,
+        "workspace": str(target_dir),
+        "disabled": refreshed.disabled,
+        "disabledSource": refreshed.disabled_source,
+        "snapshotsEnabled": refreshed.snapshots_enabled,
+        "updatedPath": updated_path,
+    }
+    if prune_stats is not None:
+        payload["pruned"] = prune_stats
+
+    human_lines = [
+        f"Bridge DISABLED for {target_dir} ({scope_label}).",
+        f"  Config: {updated_path}",
+    ]
+    if prune_stats is not None:
+        human_lines.append(
+            f"  Pruned existing snapshots: reclaimed {prune_stats['reclaimedHuman']} "
+            f"({prune_stats['deletedGitRefs']} Git ref(s), {prune_stats['deletedBlobs']} cache blob(s))."
+        )
+    emit_output(payload, human_lines, force_json=force_json, stdout_stream=stdout_stream)
+    return EXIT_OK
+
+
+def handle_enable(
+    args: Any,
+    config: BridgeConfig,
+    *,
+    force_json: bool = False,
+    stdout_stream: Any = None,
+) -> int:
+    """Re-enable Bridge for a previously disabled workspace path or project."""
+    creds_env = {"BRIDGE_CREDENTIALS_PATH": str(config.credentials_path)} if config.credentials_path else config.env
+    raw_path = getattr(args, "path", None)
+    target_dir = Path(str(raw_path)).expanduser().resolve() if raw_path else config.workspace_root.resolve()
+    target_cfg = resolve_config(cwd=target_dir, env=config.env)
+    is_project = bool(getattr(args, "project", False))
+
+    res = save_disabled_path(target_dir, disable=False, env=creds_env)
+    updated_paths = [res["path"]]
+
+    should_update_project = is_project
+    if not should_update_project and target_cfg.config_path and target_cfg.config_path.is_file():
+        try:
+            raw_proj = json.loads(target_cfg.config_path.read_text(encoding="utf-8"))
+            if isinstance(raw_proj, dict) and (raw_proj.get("disabled") is True or raw_proj.get("enabled") is False):
+                should_update_project = True
+        except Exception:
+            pass
+
+    if should_update_project:
+        updates: dict[str, Any] = {"disabled": False}
+        if target_cfg.config_path and target_cfg.config_path.is_file():
+            try:
+                raw_proj = json.loads(target_cfg.config_path.read_text(encoding="utf-8"))
+                if isinstance(raw_proj, dict) and raw_proj.get("enabled") is False:
+                    updates["enabled"] = True
+            except Exception:
+                pass
+        cfg_written = update_project_config_fields(
+            target_dir,
+            updates,
+            existing_config_path=target_cfg.config_path,
+        )
+        updated_paths.append(str(cfg_written))
+
+    marker = _find_nobridge_marker(target_dir, target_cfg.workspace_root)
+    refreshed = resolve_config(cwd=target_dir, env=config.env)
+    payload: dict[str, Any] = {
+        "ok": True,
+        "workspace": str(target_dir),
+        "disabled": refreshed.disabled,
+        "disabledSource": refreshed.disabled_source,
+        "snapshotsEnabled": refreshed.snapshots_enabled,
+        "updatedPaths": updated_paths,
+    }
+    human_lines = [
+        f"Bridge {'ENABLED' if not refreshed.disabled else 'still disabled (' + str(refreshed.disabled_source) + ')'} for {target_dir}.",
+        f"  Updated: {', '.join(updated_paths)}",
+    ]
+    if marker is not None:
+        warning = f"Marker file '{marker}' is still present and keeps Bridge disabled; remove it manually to re-enable."
+        payload["markerWarning"] = warning
+        human_lines.append(f"  Warning: {warning}")
+
+    emit_output(payload, human_lines, force_json=force_json, stdout_stream=stdout_stream)
+    return EXIT_OK
 
 
 # ---------------------------------------------------------------------------
@@ -1958,7 +2364,9 @@ _HARMLESS_REDIRECT_RE = re.compile(r"(?:^|\s)(?:2>&1|1>&2|&>/dev/null|[012]?>>/d
 
 
 def _should_auto_guard_workspace(config: BridgeConfig) -> bool:
-    """Only auto-snapshot inside Git repos or explicitly bound Bridge workspaces (never bare ~ or /tmp)."""
+    """Only auto-snapshot inside Git repos or explicitly bound Bridge workspaces (never when disabled or snapshots off)."""
+    if config.disabled or not config.snapshots_enabled:
+        return False
     return _is_git_repo(config.workspace_root) or config.is_work_context
 
 
@@ -2319,6 +2727,13 @@ def handle_guard(
         )
     )
     harness_format = "antigravity" if is_antigravity_hook else "claude"
+    if config.disabled:
+        return _emit_guard_decision(
+            allow=True,
+            force_json_cli=force_json_cli,
+            harness_format=harness_format,
+            stdout_stream=stdout_stream,
+        )
     runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
     current_agent = runtime["agentId"]
 
