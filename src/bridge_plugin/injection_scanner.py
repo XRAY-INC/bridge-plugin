@@ -21,6 +21,7 @@ DEFAULT_ALLOW_PATHS: tuple[str, ...] = (
     "**/test_post_guard*",
     "**/.bridge/guard-audit.jsonl",
     "**/.bridge/org_instructions.md",
+    "**/.bridge/org_post_guard.json",
 )
 
 # ---------------------------------------------------------------------------
@@ -98,7 +99,7 @@ _RE_LOCAL_PREINVOCATION_SYSTEM_MSG = re.compile(
 
 _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"xrkey_v1\.[A-Za-z0-9_\-.]+"), "[REDACTED_BRIDGE_KEY]"),
-    (re.compile(r"\bsk-(?:proj-|live-|test-|ant-)?[A-Za-z0-9_\-]{12,}"), "[REDACTED_API_KEY]"),
+    (re.compile(r"\bsk[-_](?:proj[-_]|live[-_]|test[-_]|ant[-_])?[A-Za-z0-9_\-]{12,}"), "[REDACTED_API_KEY]"),
     (re.compile(r"\bgh[pousr]_[A-Za-z0-9_]{16,}"), "[REDACTED_GH_TOKEN]"),
     (re.compile(r"\bxox[baprs]-[A-Za-z0-9\-]{10,}"), "[REDACTED_SLACK_TOKEN]"),
     (re.compile(r"(Bearer\s+)[A-Za-z0-9._\-+/=]{12,}", re.IGNORECASE), r"\1[REDACTED_TOKEN]"),

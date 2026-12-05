@@ -180,9 +180,11 @@ class PostGuardConfig:
     enabled: bool = True
     mode: str = "warn"
     seam_on_critical: bool = False
+    escalate_on_afk_critical: bool = True
     max_scan_bytes: int = 262_144
     allow_paths: list[str] = field(default_factory=list)
     allow_patterns: list[str] = field(default_factory=list)
+    policy_source: str = "default"
 
 
 @dataclass
@@ -318,6 +320,10 @@ class BridgeConfig:
     @property
     def frozen_path(self) -> Path:
         return self.bridge_dir / "frozen.json"
+
+    @property
+    def org_post_guard_path(self) -> Path:
+        return self.bridge_dir / "org_post_guard.json"
 
     @property
     def git_dir(self) -> Path | None:
@@ -1016,18 +1022,72 @@ def resolve_config(
         snapshots_enabled = True
         snapshots_disabled_source = None
 
-    # Resolve PostToolUse inbound guard configuration (.bridge.json postGuard + env overrides)
+    # Determine whether this directory is explicitly bound to a Bridge WORK context.
+    # Unbound personal/local directories MUST stay LOCAL even if ~/.config/bridge/credentials.json exists.
+    work_bound = bool(
+        (cfg_file is not None and cfg_file.is_file() and not config_is_opt_out_only)
+        or (explicit_org and str(explicit_org).strip())
+        or (explicit_agency_org and str(explicit_agency_org).strip())
+        or any(
+            environ.get(k, "").strip()
+            for k in ("BRIDGE_ORG_ID", "WORKSPACE_ORG_ID", "BRIDGE_PROJECT", "BRIDGE_CLIENT")
+        )
+    )
+
+    # Resolve PostToolUse inbound guard configuration with strict precedence:
+    #   defaults < org policy (.bridge/org_post_guard.json, work_bound only) < repo .bridge.json < env overrides
     pg_enabled = True
     pg_mode = "warn"
     pg_seam_on_critical = False
+    pg_escalate_on_afk_critical = True
     pg_max_scan_bytes = 262_144
     pg_allow_paths: list[str] = []
     pg_allow_patterns: list[str] = []
+    pg_policy_source = "default"
+
+    def _merge_unique_str_list(base: list[str], additions: Any) -> list[str]:
+        if not isinstance(additions, list):
+            return base
+        seen = set(base)
+        merged = list(base)
+        for item in additions:
+            if isinstance(item, str):
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    merged.append(cleaned)
+        return merged
+
+    cached_org_pg = load_cached_org_post_guard_policy(workspace_root) if work_bound else None
+    if isinstance(cached_org_pg, dict):
+        pg_policy_source = "org"
+        if "enabled" in cached_org_pg:
+            parsed_org_en = _parse_bool_flag(cached_org_pg.get("enabled"))
+            if parsed_org_en is not None:
+                pg_enabled = parsed_org_en
+        raw_org_mode = str(cached_org_pg.get("mode") or "").strip().lower()
+        if raw_org_mode in VALID_POST_GUARD_MODES:
+            pg_mode = raw_org_mode
+        if "seamOnCritical" in cached_org_pg:
+            parsed_org_seam = _parse_bool_flag(cached_org_pg.get("seamOnCritical"))
+            if parsed_org_seam is not None:
+                pg_seam_on_critical = parsed_org_seam
+        if "escalateOnAfkCritical" in cached_org_pg:
+            parsed_org_esc = _parse_bool_flag(cached_org_pg.get("escalateOnAfkCritical"))
+            if parsed_org_esc is not None:
+                pg_escalate_on_afk_critical = parsed_org_esc
+        raw_org_max = cached_org_pg.get("maxScanBytes")
+        if isinstance(raw_org_max, (int, float)) and not isinstance(raw_org_max, bool):
+            pg_max_scan_bytes = max(1024, min(4_194_304, int(raw_org_max)))
+        pg_allow_paths = _merge_unique_str_list(pg_allow_paths, cached_org_pg.get("allowPaths"))
+        pg_allow_patterns = _merge_unique_str_list(pg_allow_patterns, cached_org_pg.get("allowPatterns"))
 
     raw_pg = file_data.get("postGuard") if file_data else None
     if isinstance(raw_pg, bool):
         pg_enabled = raw_pg
+        pg_policy_source = "project"
     elif isinstance(raw_pg, dict):
+        pg_policy_source = "project"
         if "enabled" in raw_pg:
             parsed_pg = _parse_bool_flag(raw_pg.get("enabled"))
             if parsed_pg is not None:
@@ -1039,20 +1099,28 @@ def resolve_config(
             parsed_seam = _parse_bool_flag(raw_pg.get("seamOnCritical"))
             if parsed_seam is not None:
                 pg_seam_on_critical = parsed_seam
+        if "escalateOnAfkCritical" in raw_pg:
+            parsed_esc = _parse_bool_flag(raw_pg.get("escalateOnAfkCritical"))
+            if parsed_esc is not None:
+                pg_escalate_on_afk_critical = parsed_esc
         raw_max_bytes = raw_pg.get("maxScanBytes")
         if isinstance(raw_max_bytes, (int, float)) and not isinstance(raw_max_bytes, bool):
             pg_max_scan_bytes = max(1024, min(4_194_304, int(raw_max_bytes)))
-        if isinstance(raw_pg.get("allowPaths"), list):
-            pg_allow_paths = [str(p).strip() for p in raw_pg["allowPaths"] if isinstance(p, str) and p.strip()]
-        if isinstance(raw_pg.get("allowPatterns"), list):
-            pg_allow_patterns = [str(p).strip() for p in raw_pg["allowPatterns"] if isinstance(p, str) and p.strip()]
+        pg_allow_paths = _merge_unique_str_list(pg_allow_paths, raw_pg.get("allowPaths"))
+        pg_allow_patterns = _merge_unique_str_list(pg_allow_patterns, raw_pg.get("allowPatterns"))
 
     env_pg = _parse_bool_flag(environ.get("BRIDGE_POST_GUARD"))
     if env_pg is not None:
         pg_enabled = env_pg
+        pg_policy_source = "env"
     env_pg_mode = str(environ.get("BRIDGE_POST_GUARD_MODE") or "").strip().lower()
     if env_pg_mode in VALID_POST_GUARD_MODES:
         pg_mode = env_pg_mode
+        pg_policy_source = "env"
+    env_pg_esc = _parse_bool_flag(environ.get("BRIDGE_POST_GUARD_ESCALATE_AFK"))
+    if env_pg_esc is not None:
+        pg_escalate_on_afk_critical = env_pg_esc
+        pg_policy_source = "env"
     if is_disabled:
         pg_enabled = False
 
@@ -1060,21 +1128,11 @@ def resolve_config(
         enabled=pg_enabled,
         mode=pg_mode,
         seam_on_critical=pg_seam_on_critical,
+        escalate_on_afk_critical=pg_escalate_on_afk_critical,
         max_scan_bytes=pg_max_scan_bytes,
         allow_paths=pg_allow_paths,
         allow_patterns=pg_allow_patterns,
-    )
-
-    # Determine whether this directory is explicitly bound to a Bridge WORK context.
-    # Unbound personal/local directories MUST stay LOCAL even if ~/.config/bridge/credentials.json exists.
-    work_bound = bool(
-        (cfg_file is not None and cfg_file.is_file() and not config_is_opt_out_only)
-        or (explicit_org and str(explicit_org).strip())
-        or (explicit_agency_org and str(explicit_agency_org).strip())
-        or any(
-            environ.get(k, "").strip()
-            for k in ("BRIDGE_ORG_ID", "WORKSPACE_ORG_ID", "BRIDGE_PROJECT", "BRIDGE_CLIENT")
-        )
+        policy_source=pg_policy_source,
     )
 
     # 1. Resolve Organization ID & Agency Organization ID (only inherit credentials org when work_bound)
@@ -1513,3 +1571,65 @@ def save_cached_custom_instructions(workspace_root: Path, custom_instructions: A
         except Exception:
             pass
     return json_path
+
+
+# ---------------------------------------------------------------------------
+# Organization PostGuard Policy Cache (.bridge/org_post_guard.json)
+# ---------------------------------------------------------------------------
+
+
+def load_cached_org_post_guard_policy(workspace_root: Path) -> dict[str, Any] | None:
+    """Load cached organization PostGuard policy from .bridge/org_post_guard.json if present."""
+    path = workspace_root / ".bridge" / "org_post_guard.json"
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def save_cached_org_post_guard_policy(workspace_root: Path, policy: Any) -> Path | None:
+    """Persist organization PostGuard policy into .bridge/org_post_guard.json."""
+    if not isinstance(policy, dict):
+        return None
+    bridge_dir = workspace_root / ".bridge"
+    path = bridge_dir / "org_post_guard.json"
+    bridge_dir.mkdir(parents=True, exist_ok=True)
+
+    raw_mode = str(policy.get("mode") or "warn").strip().lower()
+    mode = raw_mode if raw_mode in VALID_POST_GUARD_MODES else "warn"
+    raw_max_bytes = policy.get("maxScanBytes")
+    max_scan_bytes = (
+        max(1024, min(4_194_304, int(raw_max_bytes)))
+        if isinstance(raw_max_bytes, (int, float)) and not isinstance(raw_max_bytes, bool)
+        else 262_144
+    )
+    allow_paths = [
+        str(p).strip()
+        for p in (policy.get("allowPaths") or [])
+        if isinstance(p, str) and p.strip()
+    ]
+    allow_patterns = [
+        str(p).strip()
+        for p in (policy.get("allowPatterns") or [])
+        if isinstance(p, str) and p.strip()
+    ]
+
+    payload: dict[str, Any] = {
+        "organizationId": policy.get("organizationId"),
+        "enabled": bool(policy.get("enabled", True)),
+        "mode": mode,
+        "seamOnCritical": bool(policy.get("seamOnCritical", False)),
+        "escalateOnAfkCritical": bool(policy.get("escalateOnAfkCritical", True)),
+        "maxScanBytes": max_scan_bytes,
+        "allowPaths": allow_paths,
+        "allowPatterns": allow_patterns,
+        "version": int(policy.get("version") or 0),
+        "updatedAt": policy.get("updatedAt"),
+        "fetchedAt": datetime.now(timezone.utc).isoformat(),
+        "fetchedAtEpoch": time.time(),
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return path
