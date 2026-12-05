@@ -754,11 +754,18 @@ def build_parser() -> argparse.ArgumentParser:
     unfreeze_p.add_argument("--json", action="store_true", default=False)
 
     for g_cmd in ("guard", "hook"):
-        guard_p = subparsers.add_parser(g_cmd, help="PreToolUse guard evaluating frozen files, scope leases, and pre-mutation savepoints.")
-        guard_p.add_argument("hook_target", nargs="?", help="Optional legacy hook target name (ignored; handled by Bridge Guard).")
+        guard_p = subparsers.add_parser(
+            g_cmd,
+            help="PreToolUse outbound safety guard and PostToolUse inbound prompt-injection guard (--post).",
+        )
+        guard_p.add_argument("hook_target", nargs="?", help="Optional hook target or 'audit' to inspect guard-audit.jsonl.")
         guard_p.add_argument("--tool", help="Tool name override (e.g. Edit, Write, Bash).")
         guard_p.add_argument("--file", help="Target file path override.")
         guard_p.add_argument("--command", dest="command_str", help="Shell command string override.")
+        guard_p.add_argument("--post", action="store_true", default=False, help="Run PostToolUse / PreInvocation inbound prompt-injection guard.")
+        guard_p.add_argument("--mode", choices=["warn", "quarantine", "audit-only"], default=None, help="PostToolUse guard mode override.")
+        guard_p.add_argument("--audit", action="store_true", default=False, help="Inspect recent local .bridge/guard-audit.jsonl entries.")
+        guard_p.add_argument("--limit", type=int, default=20, help="Maximum audit entries to show with --audit (default: 20).")
         guard_p.add_argument("--json", action="store_true", default=False)
 
     # 8. MCP Server
@@ -1126,7 +1133,14 @@ def run_cli(
         return handle_unfreeze(args, config, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd in ("guard", "hook"):
-        return handle_guard(args, config, stdin_stream=stdin_stream, stdout_stream=stdout_stream)
+        return handle_guard(
+            args,
+            config,
+            client=client,
+            force_json=force_json,
+            stdin_stream=stdin_stream,
+            stdout_stream=stdout_stream,
+        )
 
     if cmd == "mcp":
         return run_stdio_server(stdin_stream=stdin_stream, stdout_stream=stdout_stream, config=config, client=client)
