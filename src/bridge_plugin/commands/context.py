@@ -12,6 +12,7 @@ from ..config import (
     load_cached_custom_instructions,
     load_local_claims,
     save_cached_custom_instructions,
+    save_cached_org_post_guard_policy,
     save_cached_roster,
 )
 from ..runtime import (
@@ -373,6 +374,15 @@ def handle_context(
             data["customInstructions"] = cached_inst
             if config.org_instructions_md_path.is_file():
                 data["orgInstructionsPath"] = str(config.org_instructions_md_path)
+
+    raw_pg_policy = data.get("postGuardPolicy")
+    if isinstance(raw_pg_policy, dict):
+        try:
+            saved_pg = save_cached_org_post_guard_policy(config.workspace_root, raw_pg_policy)
+            if saved_pg and saved_pg.is_file():
+                data["orgPostGuardPolicyPath"] = str(saved_pg)
+        except Exception:
+            pass
 
     # Multi-workspace context hydration when an upstream organization is configured.
     if config.agency_organization_id and not config.is_internal_target:

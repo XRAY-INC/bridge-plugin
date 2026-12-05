@@ -54,6 +54,10 @@ When the user invokes `/bridge-afk` or `/afk` (or asks you to work autonomously 
    ```
    - The `brg guard` `PreToolUse` hook automatically blocks any `Edit`, `Write`, `MultiEdit`, or destructive `Bash` command targeting frozen globs.
 
+3. **Enable Unattended Inbound Guard Escalation**:
+   - Export `BRIDGE_AFK=1` (and optionally `BRIDGE_POST_GUARD_MODE=quarantine`) when launching unattended runs.
+   - When `brg guard --post` detects a `CRITICAL` `INJ_EXFIL_COMBO` pattern (hidden injection combined with secret/exfiltration lures) during an AFK or quarantine run, it automatically halts execution (`continue: false` / `terminationBehavior: "terminate"`) and dispatches a **Blocking 1-Click Decision Card** (`POST /api/v1/decide/escalate`, secret-masked metadata only) so a human reviews and approves before resuming.
+
 ---
 
 ## Phase 3 — Worktree Isolation & Cross-Worktree Scope Claims
