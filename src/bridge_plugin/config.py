@@ -170,6 +170,21 @@ def decode_api_key_claims(api_key: str | None) -> dict[str, Any]:
     return claims if isinstance(claims, dict) else {}
 
 
+VALID_POST_GUARD_MODES: tuple[str, ...] = ("warn", "quarantine", "audit-only")
+
+
+@dataclass
+class PostGuardConfig:
+    """Configuration for PostToolUse / PreInvocation inbound prompt-injection guard."""
+
+    enabled: bool = True
+    mode: str = "warn"
+    seam_on_critical: bool = False
+    max_scan_bytes: int = 262_144
+    allow_paths: list[str] = field(default_factory=list)
+    allow_patterns: list[str] = field(default_factory=list)
+
+
 @dataclass
 class BridgeConfig:
     """Resolved Bridge configuration for the active workspace and user."""
@@ -194,6 +209,7 @@ class BridgeConfig:
     disabled_source: str | None = None
     snapshots_enabled: bool = True
     snapshots_disabled_source: str | None = None
+    post_guard: PostGuardConfig = field(default_factory=PostGuardConfig)
     config_is_opt_out_only: bool = False
     config_path: Path | None = None
     credentials_path: Path = field(default_factory=lambda: Path.home() / ".config" / "bridge" / "credentials.json")
@@ -226,6 +242,7 @@ class BridgeConfig:
             disabled_source=self.disabled_source,
             snapshots_enabled=self.snapshots_enabled,
             snapshots_disabled_source=self.snapshots_disabled_source,
+            post_guard=self.post_guard,
             config_is_opt_out_only=self.config_is_opt_out_only,
             config_path=self.config_path,
             credentials_path=self.credentials_path,
@@ -341,6 +358,14 @@ class BridgeConfig:
     @property
     def org_instructions_md_path(self) -> Path:
         return self.bridge_dir / "org_instructions.md"
+
+    @property
+    def guard_audit_path(self) -> Path:
+        return self.bridge_dir / "guard-audit.jsonl"
+
+    @property
+    def post_guard_state_path(self) -> Path:
+        return self.bridge_dir / "post_guard_state.json"
 
 
 def resolve_git_dirs(workspace_root: Path) -> tuple[Path | None, Path | None]:
@@ -568,7 +593,7 @@ def save_session_user(
     return path
 
 
-OPT_OUT_ONLY_KEYS = frozenset({"disabled", "enabled", "snapshots", "savepoints", "autoSavepoint"})
+OPT_OUT_ONLY_KEYS = frozenset({"disabled", "enabled", "snapshots", "savepoints", "autoSavepoint", "postGuard"})
 
 
 def _parse_bool_flag(raw: Any) -> bool | None:
@@ -991,6 +1016,55 @@ def resolve_config(
         snapshots_enabled = True
         snapshots_disabled_source = None
 
+    # Resolve PostToolUse inbound guard configuration (.bridge.json postGuard + env overrides)
+    pg_enabled = True
+    pg_mode = "warn"
+    pg_seam_on_critical = False
+    pg_max_scan_bytes = 262_144
+    pg_allow_paths: list[str] = []
+    pg_allow_patterns: list[str] = []
+
+    raw_pg = file_data.get("postGuard") if file_data else None
+    if isinstance(raw_pg, bool):
+        pg_enabled = raw_pg
+    elif isinstance(raw_pg, dict):
+        if "enabled" in raw_pg:
+            parsed_pg = _parse_bool_flag(raw_pg.get("enabled"))
+            if parsed_pg is not None:
+                pg_enabled = parsed_pg
+        raw_pg_mode = str(raw_pg.get("mode") or "").strip().lower()
+        if raw_pg_mode in VALID_POST_GUARD_MODES:
+            pg_mode = raw_pg_mode
+        if "seamOnCritical" in raw_pg:
+            parsed_seam = _parse_bool_flag(raw_pg.get("seamOnCritical"))
+            if parsed_seam is not None:
+                pg_seam_on_critical = parsed_seam
+        raw_max_bytes = raw_pg.get("maxScanBytes")
+        if isinstance(raw_max_bytes, (int, float)) and not isinstance(raw_max_bytes, bool):
+            pg_max_scan_bytes = max(1024, min(4_194_304, int(raw_max_bytes)))
+        if isinstance(raw_pg.get("allowPaths"), list):
+            pg_allow_paths = [str(p).strip() for p in raw_pg["allowPaths"] if isinstance(p, str) and p.strip()]
+        if isinstance(raw_pg.get("allowPatterns"), list):
+            pg_allow_patterns = [str(p).strip() for p in raw_pg["allowPatterns"] if isinstance(p, str) and p.strip()]
+
+    env_pg = _parse_bool_flag(environ.get("BRIDGE_POST_GUARD"))
+    if env_pg is not None:
+        pg_enabled = env_pg
+    env_pg_mode = str(environ.get("BRIDGE_POST_GUARD_MODE") or "").strip().lower()
+    if env_pg_mode in VALID_POST_GUARD_MODES:
+        pg_mode = env_pg_mode
+    if is_disabled:
+        pg_enabled = False
+
+    post_guard_cfg = PostGuardConfig(
+        enabled=pg_enabled,
+        mode=pg_mode,
+        seam_on_critical=pg_seam_on_critical,
+        max_scan_bytes=pg_max_scan_bytes,
+        allow_paths=pg_allow_paths,
+        allow_patterns=pg_allow_patterns,
+    )
+
     # Determine whether this directory is explicitly bound to a Bridge WORK context.
     # Unbound personal/local directories MUST stay LOCAL even if ~/.config/bridge/credentials.json exists.
     work_bound = bool(
@@ -1201,6 +1275,7 @@ def resolve_config(
         disabled_source=disabled_source,
         snapshots_enabled=bool(snapshots_enabled),
         snapshots_disabled_source=snapshots_disabled_source,
+        post_guard=post_guard_cfg,
         config_is_opt_out_only=config_is_opt_out_only,
         config_path=cfg_file,
         credentials_path=cred_path,

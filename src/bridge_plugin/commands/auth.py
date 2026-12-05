@@ -958,6 +958,12 @@ def _install_skill_bundle(skills_root: Path, files_written: list[str]) -> None:
         files_written.append(str(dest))
 
 
+CLAUDE_POST_GUARD_MATCHER = "WebFetch|WebSearch|mcp__.*|Bash|Read"
+ANTIGRAVITY_POST_GUARD_MATCHER = (
+    "search_web|browser_.*|mcp_.*|call_mcp_tool|read_resource|run_command|read_file"
+)
+
+
 def _ensure_pretooluse_guard_hook(
     hooks_file: Path,
     guard_cmd: str,
@@ -1003,7 +1009,7 @@ def _ensure_pretooluse_guard_hook(
         if statusbar_cmd:
             has_custom_preinv = False
             for grp_name, grp_val in existing.items():
-                if grp_name == "bridge-status" or not isinstance(grp_val, dict):
+                if grp_name in ("bridge-status", "bridge-guard") or not isinstance(grp_val, dict):
                     continue
                 pre_inv_list = grp_val.get("PreInvocation")
                 if isinstance(pre_inv_list, list) and pre_inv_list:
@@ -1020,20 +1026,20 @@ def _ensure_pretooluse_guard_hook(
                     ]
                 }
 
-        existing["bridge-guard"] = {
-            "PreToolUse": [
-                {
-                    "matcher": default_matcher,
-                    "hooks": [
-                        {
-                            "type": "command",
-                            "command": guard_cmd,
-                            "timeout": 10,
-                        }
-                    ],
-                }
-            ]
-        }
+        guard_grp = existing.get("bridge-guard") if isinstance(existing.get("bridge-guard"), dict) else {}
+        guard_grp["PreToolUse"] = [
+            {
+                "matcher": default_matcher,
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": guard_cmd,
+                        "timeout": 10,
+                    }
+                ],
+            }
+        ]
+        existing["bridge-guard"] = guard_grp
         hooks_file.parent.mkdir(parents=True, exist_ok=True)
         hooks_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
         files_written.append(str(hooks_file))
@@ -1059,7 +1065,7 @@ def _ensure_pretooluse_guard_hook(
             if not isinstance(hk, dict):
                 continue
             cmd_str = str(hk.get("command") or "")
-            if "brg guard" in cmd_str or "bridge guard" in cmd_str:
+            if ("brg guard" in cmd_str or "bridge guard" in cmd_str) and "--post" not in cmd_str:
                 hk["command"] = guard_cmd
                 has_brg_guard = True
 
@@ -1098,6 +1104,109 @@ def _ensure_pretooluse_guard_hook(
     files_written.append(str(hooks_file))
 
 
+def _ensure_posttooluse_guard_hook(
+    hooks_file: Path,
+    post_guard_cmd: str,
+    files_written: list[str],
+    *,
+    default_matcher: str = CLAUDE_POST_GUARD_MATCHER,
+    antigravity_format: bool = False,
+) -> None:
+    """Register or update PostToolUse (and Antigravity PreInvocation fallback) inbound guard hooks idempotently."""
+    existing: dict[str, Any] = {}
+    if hooks_file.is_file():
+        try:
+            loaded = json.loads(hooks_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    if antigravity_format:
+        if isinstance(existing.get("hooks"), dict):
+            hooks_post = existing["hooks"].get("PostToolUse")
+            if isinstance(hooks_post, list):
+                kept_post = [
+                    grp
+                    for grp in hooks_post
+                    if not any(
+                        ("brg guard" in str(hk.get("command", "")) or "bridge guard" in str(hk.get("command", "")))
+                        and "--post" in str(hk.get("command", ""))
+                        for hk in (grp.get("hooks") or [])
+                        if isinstance(hk, dict)
+                    )
+                ]
+                if kept_post:
+                    existing["hooks"]["PostToolUse"] = kept_post
+                else:
+                    existing["hooks"].pop("PostToolUse", None)
+            if not existing["hooks"]:
+                existing.pop("hooks", None)
+
+        guard_grp = existing.get("bridge-guard") if isinstance(existing.get("bridge-guard"), dict) else {}
+        guard_grp["PostToolUse"] = [
+            {
+                "matcher": default_matcher,
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": post_guard_cmd,
+                        "timeout": 5,
+                    }
+                ],
+            }
+        ]
+        guard_grp["PreInvocation"] = [
+            {
+                "type": "command",
+                "command": post_guard_cmd,
+                "timeout": 5,
+            }
+        ]
+        existing["bridge-guard"] = guard_grp
+        hooks_file.parent.mkdir(parents=True, exist_ok=True)
+        hooks_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+        files_written.append(str(hooks_file))
+        return
+
+    hooks_section = existing.setdefault("hooks", {})
+    if not isinstance(hooks_section, dict):
+        hooks_section = {}
+        existing["hooks"] = hooks_section
+
+    post_list = hooks_section.get("PostToolUse")
+    if not isinstance(post_list, list):
+        post_list = []
+
+    has_post_guard = False
+    for group in post_list:
+        if not isinstance(group, dict):
+            continue
+        inner_hooks = group.get("hooks")
+        if not isinstance(inner_hooks, list):
+            continue
+        for hk in inner_hooks:
+            if not isinstance(hk, dict):
+                continue
+            cmd_str = str(hk.get("command") or "")
+            if ("brg guard" in cmd_str or "bridge guard" in cmd_str) and "--post" in cmd_str:
+                hk["command"] = post_guard_cmd
+                has_post_guard = True
+
+    if not has_post_guard:
+        post_list.append(
+            {
+                "matcher": default_matcher,
+                "hooks": [{"type": "command", "command": post_guard_cmd}],
+            }
+        )
+    hooks_section["PostToolUse"] = post_list
+
+    hooks_file.parent.mkdir(parents=True, exist_ok=True)
+    hooks_file.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    files_written.append(str(hooks_file))
+
+
 def _setup_global_machine(
     home_dir: Path,
     files_written: list[str],
@@ -1109,6 +1218,7 @@ def _setup_global_machine(
     """Configure global Claude Code, Antigravity, Cursor, and Codex harnesses on the machine."""
     brg_bin = home_dir / ".local" / "bin" / "brg"
     guard_cmd = f"{brg_bin} guard" if brg_bin.exists() else "brg guard"
+    post_guard_cmd = f"{guard_cmd} --post"
     statusbar_cmd = f"{brg_bin} status-bar" if brg_bin.exists() else "brg status-bar"
     mcp_bin = home_dir / ".local" / "bin" / "bridge-mcp"
     mcp_cmd = str(mcp_bin) if mcp_bin.exists() else "bridge-mcp"
@@ -1139,6 +1249,13 @@ def _setup_global_machine(
             antigravity_format=True,
             statusbar_cmd=statusbar_cmd,
         )
+        _ensure_posttooluse_guard_hook(
+            home_dir / ".gemini" / "config" / "hooks.json",
+            post_guard_cmd,
+            files_written,
+            default_matcher=ANTIGRAVITY_POST_GUARD_MATCHER,
+            antigravity_format=True,
+        )
 
         agy_mcp_path = home_dir / ".gemini" / "antigravity" / "mcp_config.json"
         if agy_mcp_path.parent.is_dir() or agy_mcp_path.is_file():
@@ -1168,6 +1285,12 @@ def _setup_global_machine(
             files_written,
             default_matcher="Edit|Write|MultiEdit|Bash",
             statusbar_cmd=statusbar_cmd,
+        )
+        _ensure_posttooluse_guard_hook(
+            home_dir / ".claude" / "settings.json",
+            post_guard_cmd,
+            files_written,
+            default_matcher=CLAUDE_POST_GUARD_MATCHER,
         )
 
     if target_filter in ("all", "machine", "cursor"):

@@ -1,5 +1,5 @@
 {
-  "description": "Bridge Context Gate (SessionStart) and Local Safety Guard (PreToolUse) — hydrates 7-day organizational context and session-reloaded Organization Custom Instructions at session start, and enforces frozen files (.bridge/frozen.json), cross-worktree scope claims (.bridge/claims.json), destructive command blocks, and automatic off-branch savepoints before mutating tool calls.",
+  "description": "Bridge Context Gate (SessionStart), Local Safety Guard (PreToolUse), and Inbound Prompt-Injection Guard (PostToolUse) — hydrates 7-day organizational context and session-reloaded Organization Custom Instructions at session start, enforces frozen files (.bridge/frozen.json), cross-worktree scope claims (.bridge/claims.json), destructive command blocks, and automatic off-branch savepoints before mutating tool calls, and scans untrusted inbound tool outputs for indirect prompt-injection patterns.",
   "hooks": {
     "SessionStart": [
       {
@@ -19,6 +19,17 @@
           {
             "type": "command",
             "command": "brg guard"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "WebFetch|WebSearch|mcp__.*|search_web|browser_.*|mcp_.*|call_mcp_tool|read_resource|Bash|run_command|Read|read_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "brg guard --post"
           }
         ]
       }
