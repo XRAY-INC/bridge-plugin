@@ -394,7 +394,12 @@ def build_parser() -> argparse.ArgumentParser:
     dec_list_p.add_argument("--status", help="Filter by status (OPEN, DECIDED).")
     dec_list_p.add_argument("--urgency", help="Filter by urgency (CRITICAL, HIGH, STANDARD, LOW).")
     dec_list_p.add_argument("--task", help="Filter by blockedTaskId.")
-    dec_list_p.add_argument("--limit", type=int, default=25)
+    dec_list_p.add_argument(
+        "--limit",
+        type=int,
+        default=100,
+        help="Max decisions (the server returns at most 100; a note says when more may exist).",
+    )
     dec_list_p.add_argument("--json", action="store_true", default=False)
 
     dec_show_p = decide_sub.add_parser("show", help="Show details and rankings for a decision.")
@@ -922,6 +927,11 @@ def run_cli(
         )
 
     if cmd == "whoami":
+        if (
+            getattr(args, "identifier", None)
+            and str(args.identifier).strip().lower() in ("show", "me", "current", "status")
+        ):
+            args.identifier = None
         if getattr(args, "identifier", None) or getattr(args, "email", None) or getattr(args, "roster", False) or getattr(args, "clear", False):
             return handle_user(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
         return handle_auth_whoami(args, config, client, force_json=force_json, stdout_stream=stdout_stream)

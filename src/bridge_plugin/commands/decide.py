@@ -251,6 +251,17 @@ def handle_decide_list(
             ]
         )
     table = format_table(["ID", "STATUS", "URGENCY", "BLOCKED_TASK", "TOP_OPTION", "TITLE"], rows)
+    requested = params.get("limit")
+    if isinstance(requested, int) and requested > 0 and len(decisions) >= min(requested, 100):
+        # A full page used to look like "everything": older cards silently fell off the end.
+        note = (
+            f"Showing the newest {len(decisions)} decisions; older ones may exist. "
+            "Narrow with --status, --urgency or --task."
+        )
+        if isinstance(resp.data, dict):
+            resp.data["truncated"] = True
+            resp.data["note"] = note
+        table = f"{table}\n{note}"
     emit_output(resp.data, table, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
 
@@ -280,7 +291,8 @@ def handle_decide_show(
     if not isinstance(decision, dict):
         emit_output(
             {"ok": False, "error": "DECISION_NOT_FOUND", "decisionId": decision_id},
-            f"Decision '{decision_id}' not found.",
+            f"Decision '{decision_id}' is not in this workspace. It was never created here, or it was deleted "
+            "(a hard retract, or its owner was removed). Bridge keeps no copy of deleted decisions.",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )
