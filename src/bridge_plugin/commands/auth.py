@@ -304,6 +304,28 @@ def _fetch_server_roster_if_needed(
     return roster_map
 
 
+# Words people type as subcommands. Saved as an identity they made every later command run as
+# a teammate called "List" (e.g. `brg user list`), so they map to the real flags instead.
+_USER_ROSTER_WORDS = frozenset({"list", "ls", "roster", "team", "all"})
+_USER_CLEAR_WORDS = frozenset({"clear", "reset", "unset", "none", "logout"})
+_USER_SHOW_WORDS = frozenset({"show", "me", "current", "status"})
+
+
+def _normalize_user_subcommand(args: Any) -> None:
+    ident = getattr(args, "identifier", None)
+    if not isinstance(ident, str):
+        return
+    word = ident.strip().lower()
+    if word in _USER_ROSTER_WORDS:
+        args.identifier = None
+        args.roster = True
+    elif word in _USER_CLEAR_WORDS:
+        args.identifier = None
+        args.clear = True
+    elif word in _USER_SHOW_WORDS:
+        args.identifier = None
+
+
 def handle_user(
     args: Any,
     config: BridgeConfig,
@@ -313,6 +335,7 @@ def handle_user(
     stdout_stream: Any = None,
 ) -> int:
     """View, set, list workspace roster aliases, or clear active teammate identity for shared-login setups."""
+    _normalize_user_subcommand(args)
     if getattr(args, "roster", False):
         roster_map = _fetch_server_roster_if_needed(config, client)
         roster_list: list[dict[str, Any]] = []
