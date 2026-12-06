@@ -301,10 +301,7 @@ def build_context_snapshot(config: BridgeConfig, client: BridgeClient) -> dict[s
     custom_instructions: dict[str, Any] | None = load_cached_custom_instructions(config.workspace_root)
 
     if config.is_work_context and (config.is_authenticated or config.is_bound):
-        dec_params: dict[str, Any] = {"status": "OPEN"}
-        if config.repository:
-            dec_params["repository"] = config.repository
-        dec_resp = client.request("GET", "/api/v1/decide", params=dec_params, require_auth=False)
+        dec_resp = _fetch_open_decisions(config, client)
         if dec_resp.ok and isinstance(dec_resp.data.get("decisions"), list):
             open_decisions = dec_resp.data["decisions"]
 
@@ -371,18 +368,39 @@ def build_context_snapshot(config: BridgeConfig, client: BridgeClient) -> dict[s
     }
 
 
+def _fetch_open_decisions(config: BridgeConfig, client: BridgeClient) -> Any:
+    """Open decisions for the context gate, at the server's maximum page.
+
+    The server applies its page limit (default 50) before the repository filter, so with more than
+    a page of open cards in the org, this repository's older open cards dropped out of the context
+    gate without a trace. Ask for the maximum and say so when the page is full.
+    """
+    params: dict[str, Any] = {"status": "OPEN", "limit": 100}
+    if config.repository:
+        params["repository"] = config.repository
+    resp = client.request("GET", "/api/v1/decide", params=params, require_auth=False)
+    decisions = resp.data.get("decisions") if isinstance(resp.data, dict) else None
+    if resp.ok and isinstance(decisions, list) and len(decisions) >= 100 and isinstance(resp.data, dict):
+        resp.data["truncated"] = True
+        resp.data["note"] = "100 open decisions returned, the server's limit; older open decisions may be missing."
+    return resp
+
+
 def read_mcp_resource(uri: str, config: BridgeConfig, client: BridgeClient) -> dict[str, Any]:
     """Resolve one of the 3 URI-addressed MCP resources."""
     if uri == "bridge://context":
         data = build_context_snapshot(config, client)
     elif uri == "bridge://decisions/open":
-        dec_params = {"status": "OPEN", "repository": config.repository} if config.repository else {"status": "OPEN"}
-        resp = client.request("GET", "/api/v1/decide", params=dec_params, require_auth=False)
+        resp = _fetch_open_decisions(config, client)
+        decisions = resp.data.get("decisions", []) if isinstance(resp.data.get("decisions"), list) else []
         data = {
             "ok": resp.ok,
             "uri": uri,
-            "decisions": resp.data.get("decisions", []),
+            "decisions": decisions,
         }
+        if resp.data.get("truncated"):
+            data["truncated"] = True
+            data["note"] = resp.data.get("note")
     elif uri == "bridge://tasks/active":
         repo_params = {"repository": config.repository} if config.repository else None
         tasks_resp = client.request("GET", "/api/v1/tasks", params=repo_params, require_auth=False)
@@ -510,7 +528,7 @@ def call_mcp_tool_handler(
                 roster=False,
                 clear=False,
             )
-            code = handle_user(ns, config, force_json=True, stdout_stream=buf)
+            code = handle_user(ns, config, client, force_json=True, stdout_stream=buf)
             result_data = buf.get_json()
         elif args_dict.get("write_topic") and args_dict.get("write_body"):
             from .commands.memory import handle_scratchpad_write
@@ -694,7 +712,8 @@ def call_mcp_tool_handler(
                 status=args_dict.get("status"),
                 urgency=args_dict.get("urgency"),
                 task=args_dict.get("task_id"),
-                limit=args_dict.get("limit", 25),
+                # Same default as the CLI: the server's maximum, with a truncation flag on a full page.
+                limit=args_dict.get("limit") or 100,
             )
             code = handle_decide_list(ns, config, client, force_json=True, stdout_stream=buf)
         result_data = buf.get_json()

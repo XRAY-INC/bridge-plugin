@@ -19,6 +19,10 @@ from ..runtime import (
 )
 
 
+
+# GET /api/v1/decide returns at most this many decisions (src/app/api/v1/decide/route.ts).
+DECIDE_LIST_MAX = 100
+
 def _parse_options_input(raw_options: str | None) -> list[dict[str, Any]]:
     if not raw_options:
         return [
@@ -229,11 +233,34 @@ def handle_decide_list(
         params["urgency"] = str(args.urgency).upper()
     if getattr(args, "task", None):
         params["blockedTaskId"] = args.task
-    if getattr(args, "limit", None):
-        params["limit"] = int(args.limit)
+    raw_limit = getattr(args, "limit", None)
+    try:
+        limit = DECIDE_LIST_MAX if raw_limit is None else int(raw_limit)
+    except (TypeError, ValueError):
+        limit = 0
+    if limit < 1:
+        emit_output(
+            {"ok": False, "error": "INVALID_LIMIT", "limit": raw_limit},
+            f"Error: --limit must be a whole number from 1 to {DECIDE_LIST_MAX}.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_ERROR
+    limit = min(limit, DECIDE_LIST_MAX)
+    # Ask for one more than shown, so "more exist" is a fact rather than a guess, except at the
+    # server's cap, where a full page can only say "more may exist".
+    params["limit"] = min(limit + 1, DECIDE_LIST_MAX)
 
     resp = client.request("GET", "/api/v1/decide", params=params)
     decisions = resp.data.get("decisions", []) if isinstance(resp.data.get("decisions"), list) else []
+    more_exist = len(decisions) > limit
+    at_cap = not more_exist and limit == DECIDE_LIST_MAX and len(decisions) >= DECIDE_LIST_MAX
+    if more_exist:
+        decisions = decisions[:limit]
+        if isinstance(resp.data, dict):
+            resp.data["decisions"] = decisions
+            if isinstance(resp.data.get("count"), int):
+                resp.data["count"] = len(decisions)
     rows = []
     for d in decisions:
         if not isinstance(d, dict):
@@ -251,15 +278,17 @@ def handle_decide_list(
             ]
         )
     table = format_table(["ID", "STATUS", "URGENCY", "BLOCKED_TASK", "TOP_OPTION", "TITLE"], rows)
-    requested = params.get("limit")
-    if isinstance(requested, int) and requested > 0 and len(decisions) >= min(requested, 100):
+    if more_exist or at_cap:
         # A full page used to look like "everything": older cards silently fell off the end.
         note = (
-            f"Showing the newest {len(decisions)} decisions; older ones may exist. "
-            "Narrow with --status, --urgency or --task."
-        )
+            f"Showing the newest {len(decisions)} decisions; older ones exist. "
+            if more_exist
+            else f"Showing the newest {len(decisions)} decisions, the server's limit; older ones may exist. "
+        ) + "Narrow by status, urgency or task."
         if isinstance(resp.data, dict):
             resp.data["truncated"] = True
+            # True when Bridge returned more than was shown; False at the server cap (a hint only).
+            resp.data["truncatedCertain"] = more_exist
             resp.data["note"] = note
         table = f"{table}\n{note}"
     emit_output(resp.data, table, force_json=force_json, stdout_stream=stdout_stream)
@@ -268,7 +297,7 @@ def handle_decide_list(
 
 def handle_decide_show(
     args: Any,
-    _config: BridgeConfig,
+    config: BridgeConfig,
     client: BridgeClient,
     *,
     force_json: bool = False,
@@ -286,13 +315,24 @@ def handle_decide_show(
         return EXIT_ERROR
 
     resp = client.request("GET", "/api/v1/decide", params={"decisionId": decision_id})
+    if not resp.ok:
+        # Auth, scope, server and network failures are not "not found": say what failed, keep its
+        # exit code (3 for missing auth/config, 4 offline), and never suggest the card is gone.
+        emit_output(
+            resp.data if isinstance(resp.data, dict) else {"ok": False},
+            f"Error: could not read decision '{decision_id}': {resp.error or resp.status_code}.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return resp.exit_code or EXIT_ERROR
     decisions = resp.data.get("decisions", []) if isinstance(resp.data.get("decisions"), list) else []
     decision = decisions[0] if decisions else resp.data.get("decision")
     if not isinstance(decision, dict):
+        workspace = config.organization_id or "this workspace"
         emit_output(
-            {"ok": False, "error": "DECISION_NOT_FOUND", "decisionId": decision_id},
-            f"Decision '{decision_id}' is not in this workspace. It was never created here, or it was deleted "
-            "(a hard retract, or its owner was removed). Bridge keeps no copy of deleted decisions.",
+            {"ok": False, "error": "DECISION_NOT_FOUND", "decisionId": decision_id, "organizationId": config.organization_id},
+            f"Decision '{decision_id}' was not found in {workspace}. Check the ID and that this folder is "
+            "bound to the right workspace ('brg status'). It may also have been deleted.",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )
