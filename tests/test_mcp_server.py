@@ -390,7 +390,7 @@ def test_cross_agent_skills_manifests_and_session_start_hook() -> None:
     assert "bridge_context_pull" in hook_cmd
     assert "customInstructions" in hook_cmd
     guard_cmd = hooks_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
-    assert guard_cmd == "brg guard"
+    assert guard_cmd.endswith('exec "$B" guard')  # PATH-safe wrapper (audit PR 12)
 
 
 def test_stdio_framing_loop(tmp_path: Path) -> None:

@@ -57,7 +57,14 @@ curl -sS "https://bridge.xray.tech/api/v1/fleet/context?days=7&team=platform-eng
 ### 2.3 Tasks & Two-Sided Fact Verification
 - **`GET /api/v1/tasks`** — List workspace tasks and verification states.
 - **`POST /api/v1/tasks`** — Create or stage a task (`title`, `description`, `externalSource`, `externalId`, `verificationTier`, `verificationProof`).
-- **`PATCH /api/v1/tasks`** — Update `taskId` (`status`, `assigneeMembershipId`, `verificationTier`).
+- **`PATCH /api/v1/tasks`** — Update one task by `taskId`. Every other field is optional:
+  - Ownership and wording: `assigneeMembershipId`, `title` (≤240), `nextAction` (≤500), `contextNote` (one `{ note }`, ≤5,000 chars) or `contextNotes` (an array).
+  - Filing: `projectId`, `project`, `projectName`, `projectSlug`, `repositoryFullName`, `repository`, `teamId`. Use these to move a task between projects or teams.
+  - Hierarchy: `parentTaskId`, `externalParentRef` (each ≤80).
+  - State: `status` (`BACKLOG` | `TODO` | `IN_PROGRESS` | `BLOCKED_ON_DECISION` | `DONE` | `CANCELED`), `archived`, `verificationTier` (`UNVERIFIED` | `TIER1_READY` | `TIER2_CANDIDATE` | `TIER0_AUTO`), `clearCorruptedEvidence`.
+  - Judge fields (written by Bridge's AI judge; don't use them for notes): `decisionRationale`, `aiJudgeReasoning`.
+  - `organizationId` when the key can reach more than one workspace.
+  - `priority` and `description` can't be changed with PATCH.
 - **`POST /api/v1/ingest/facts`** — Ingest bounded (`<=280` char) facts for two-sided task reconciliation:
   ```json
   {
@@ -105,7 +112,8 @@ curl -sS "https://bridge.xray.tech/api/v1/fleet/context?days=7&team=platform-eng
   - **Append caveats & AI metadata later:** `POST /api/v1/decide/escalate` with `{ "action": "ANNOTATE", "decisionId": "<id>", "confidence": 75, "confidenceReason": "...", "caveats": ["New risk"], "appendCaveats": true, "additionalInfo": "Extra context", "appendAdditionalInfo": true }`.
 - **`PATCH /api/v1/decide/<id>`** — Partially update AI `confidence`, `confidenceReason`, `caveats` (`appendCaveats: true`), `additionalInfo` (`appendAdditionalInfo: true`), or `optionAnnotations` on an existing decision without resending all options.
 - **`POST /api/v1/decide/guest-vote`** — Zero-login 1-Click Magic Link vote endpoint (`token`, `optionId` or `customOption: { label, summary }`, `score`, `rationale`). Auto-resolves the Decision (`status: "DECIDED"`) and unblocks waiting tasks when an `APPROVER` stakeholder votes.
-- **`POST /api/v1/decide/<id>/score`** — Score an option (`optionId`, `criterionId`, `score` 1-10) or resolve (`action: "resolve"`, `chosenOptionId`, `rationale`).
+- **`POST /api/v1/decide/<id>/score`** — Score options against criteria. Body: `{ "score": { "optionId", "criterionId", "score": 1-10, "rationale" } }`, `{ "scores": [ ... ] }`, or `{ "criteriaWeights": [ { "criterionId", "weight": 1-10 } ] }`. It does not resolve a decision.
+- **Resolve a decision:** `POST /api/v1/decide/escalate` with `{ "action": "ENDORSE", "decisionId": "<id>", "chosenOptionId": "<optionId>", "rationale": "..." }` (or `customOption: { label, summary }` instead of `chosenOptionId`).
 
 ### 2.5 Interstitial Seams, Projects, Scope Leases & Scratchpad
 - **`GET | POST | PATCH | DELETE /api/v1/fleet/seam`**

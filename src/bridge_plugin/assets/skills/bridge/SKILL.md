@@ -111,8 +111,8 @@ brg handoff "Completed PKCE flow; ready for staging review"
   - `bridge_context`: Local status + scratchpad read/write; `user` (with optional `email`, `name`, `session`) switches the teammate for later calls.
   - `bridge_context_pull`: Broad 7-day org context (`days`, `team`, `repo`) + session-reloaded `customInstructions` from `GET /api/v1/fleet/context`.
   - `bridge_brief_latest`: Latest `ORG` and `TEAM` Morning Briefs + 72-hour `Correction`s from `GET /api/v1/briefs`.
-  - `bridge_seam`: `action: "log" | "edit" | "retract" | "list"`, `tag: "win" | "decision" | "friction" | "handoff"`. `list` is org-wide unless `repo` is set. `user` must resolve to an email (roster or `emailDomain`), else `USER_NOT_RESOLVED`.
+  - `bridge_seam`: `action: "log" | "edit" | "retract" | "list"`; `tag: "win" | "decision" | "friction" | "handoff"`. `list` is org-wide unless `repo` is set. `user` must resolve to an email (roster or `emailDomain`), else `USER_NOT_RESOLVED`.
   - `bridge_decide`: `action: "list" | "propose" | "edit" | "annotate" | "score" | "resolve" | "status"`. `score` needs `decision_id`, `option`, `criterion` and `score` (else `MISSING_ARGUMENT`).
-  - `bridge_scope`: `action: "claim" | "release" | "list"`.
-  - `bridge_job`: `action: "list" | "claim" | "complete"`.
+  - `bridge_scope`: `action: "claim" | "release" | "list" | "freeze" | "unfreeze" | "savepoint" | "undo"`.
+  - `bridge_job`: `action: "list" | "dispatch" | "claim" | "complete" | "capsule"`.
   - `bridge_fact`: Direct bounded `<=280 char` fact ingestion for two-sided task reconciliation.

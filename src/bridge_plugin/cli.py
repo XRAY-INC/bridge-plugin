@@ -68,6 +68,7 @@ from .commands.seam import (
     handle_seam_retract,
 )
 from .commands.statusbar import handle_status_bar
+from .commands.version import handle_version
 from .commands.tasks import (
     handle_jobs_claim,
     handle_jobs_complete,
@@ -201,6 +202,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     status_p = subparsers.add_parser("status", help="Show Bridge workspace status, bound task, claims, and spool.")
     status_p.add_argument("--json", action="store_true", default=False)
+
+    version_p = subparsers.add_parser(
+        "version",
+        help="Show this plugin's version and the Bridge server's (GET /api/v1/version), and warn when they don't match.",
+    )
+    version_p.add_argument("--json", action="store_true", default=False)
 
     for sb_cmd in ("status-bar", "statusbar", "banner"):
         sb_p = subparsers.add_parser(
@@ -982,6 +989,9 @@ def run_cli(
 
     if cmd == "status":
         return handle_status(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
+
+    if cmd == "version":
+        return handle_version(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd in ("status-bar", "statusbar", "banner"):
         return handle_status_bar(

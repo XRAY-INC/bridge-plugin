@@ -879,13 +879,18 @@ def test_setup_registers_posttooluse_idempotently_across_claude_and_antigravity(
     assert "PreToolUse" in codex_cfg["hooks"]
     assert "PostToolUse" not in codex_cfg["hooks"]
 
-    # Repo hooks/hooks.json and src/bridge_plugin/assets/hooks.json are identical and include PostToolUse
+    # Repo hooks/hooks.json (Claude Code format) and src/bridge_plugin/assets/hooks.json
+    # (Antigravity format) run the same guard commands; only SessionStart output differs (CLI-27)
     repo_root = Path(__file__).resolve().parents[1]
     root_hooks = (repo_root / "hooks" / "hooks.json").read_text(encoding="utf-8")
     asset_hooks = (repo_root / "src" / "bridge_plugin" / "assets" / "hooks.json").read_text(encoding="utf-8")
-    assert root_hooks == asset_hooks
+    for event, sub in (("PreToolUse", "guard"), ("PostToolUse", "guard --post")):
+        assert [h["command"] for g in json.loads(root_hooks)["hooks"][event] for h in g["hooks"]] == [
+            f'B="$HOME/.local/bin/brg"; [ -x "$B" ] || B=brg; exec "$B" {sub}'
+        ]
+        assert [h["command"] for g in json.loads(asset_hooks)["hooks"][event] for h in g["hooks"]] == [f"brg {sub}"]
     parsed_hooks = json.loads(root_hooks)
-    assert parsed_hooks["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "brg guard --post"
+    assert parsed_hooks["hooks"]["PostToolUse"][0]["hooks"][0]["command"].endswith('exec "$B" guard --post')
 
 
 # ---------------------------------------------------------------------------
@@ -1183,7 +1188,7 @@ def test_afk_blocking_decision_escalation_on_critical_exfil_combo(tmp_path: Path
     assert "secretpayload999" not in json.dumps(decide_body)
     assert "sk_live_verysecret123456" not in json.dumps(decide_body)
 
-    # --mode quarantine (without BRIDGE_AFK=1) also escalates CRITICAL INJ_EXFIL_COMBO
+    # --mode quarantine (without BRIDGE_AFK=1) also escalates CRITICAL INJ_EXFIL_COMBO (here it reuses the card)
     requests_seen.clear()
     out_q = NonTTYBuffer()
     assert (
@@ -1206,8 +1211,11 @@ def test_afk_blocking_decision_escalation_on_critical_exfil_combo(tmp_path: Path
         )
         == EXIT_OK
     )
-    assert json.loads(out_q.getvalue())["continue"] is False
-    assert sum(1 for (u, _) in requests_seen if "/api/v1/decide/escalate" in u) == 1
+    q_res = json.loads(out_q.getvalue())
+    assert q_res["continue"] is False
+    # The same payload within 24 hours reuses the card already filed (audit CLI-24)
+    assert "dec_pg_afk_1" in q_res["stopReason"]
+    assert sum(1 for (u, _) in requests_seen if "/api/v1/decide/escalate" in u) == 0
 
     # Non-INJ_EXFIL_COMBO (XML directive alone) NEVER escalates a blocking decision
     requests_seen.clear()
