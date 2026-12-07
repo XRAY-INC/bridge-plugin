@@ -110,8 +110,8 @@ brg handoff "Completed PKCE flow; ready for staging review"
   - `bridge_context`: Local status + scratchpad read/write.
   - `bridge_context_pull`: Broad 7-day org context (`days`, `team`, `repo`) + session-reloaded `customInstructions` from `GET /api/v1/fleet/context`.
   - `bridge_brief_latest`: Latest `ORG` and `TEAM` Morning Briefs + 72-hour `Correction`s from `GET /api/v1/briefs`.
-  - `bridge_seam`: `action: "log" | "edit" | "retract" | "list"`, `tag: "win" | "decision" | "friction" | "handoff"`.
-  - `bridge_decide`: `action: "list" | "propose" | "score" | "resolve" | "status"`.
-  - `bridge_scope`: `action: "claim" | "release" | "list"`.
-  - `bridge_job`: `action: "list" | "claim" | "complete"`.
+  - `bridge_seam`: `action: "log" | "edit" | "retract" | "list"`; `tag: "win" | "decision" | "friction" | "handoff"`.
+  - `bridge_decide`: `action: "list" | "propose" | "edit" | "annotate" | "score" | "resolve" | "status"`. Unknown actions fall back to `list`.
+  - `bridge_scope`: `action: "claim" | "release" | "list" | "freeze" | "unfreeze" | "savepoint" | "undo"`.
+  - `bridge_job`: `action: "list" | "dispatch" | "claim" | "complete" | "capsule"`.
   - `bridge_fact`: Direct bounded `<=280 char` fact ingestion for two-sided task reconciliation.

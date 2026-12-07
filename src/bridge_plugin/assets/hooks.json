@@ -1,5 +1,5 @@
 {
-  "description": "Bridge Context Gate (SessionStart), Local Safety Guard (PreToolUse), and Inbound Prompt-Injection Guard (PostToolUse) — hydrates 7-day organizational context and session-reloaded Organization Custom Instructions at session start, enforces frozen files (.bridge/frozen.json), cross-worktree scope claims (.bridge/claims.json), destructive command blocks, and automatic off-branch savepoints before mutating tool calls, and scans untrusted inbound tool outputs for indirect prompt-injection patterns.",
+  "description": "Bridge Context Gate (SessionStart), Local Safety Guard (PreToolUse), and Inbound Prompt-Injection Guard (PostToolUse) — reminds the agent at session start to pull 7-day organizational context and session-reloaded Organization Custom Instructions (the hook itself makes no network call), enforces frozen files (.bridge/frozen.json), cross-worktree scope claims (.bridge/claims.json), destructive command blocks, and automatic off-branch savepoints before mutating tool calls, and scans untrusted inbound tool outputs for indirect prompt-injection patterns.",
   "hooks": {
     "SessionStart": [
       {

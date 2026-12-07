@@ -113,6 +113,28 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 _RE_WHITESPACE = re.compile(r"\s+")
 
+# Documentation context (audit CLI-24): the guard's own docs, the README and Bridge's
+# /changelog name the tags it scans for next to words like `.env`. A directive that sits
+# inside a code fence, an inline code span or <code>/<pre>, or in a documentation file,
+# is a mention, not an instruction: it still warns, but it is never CRITICAL by co-occurrence.
+_RE_CODE_SPANS = re.compile(
+    r"(?P<fence>```|~~~)[\s\S]*?(?P=fence)|`[^`\n]+`|<code\b[^>]*>[\s\S]*?</code\s*>|<pre\b[^>]*>[\s\S]*?</pre\s*>",
+    re.IGNORECASE,
+)
+DOCUMENTATION_SUFFIXES: tuple[str, ...] = (".md", ".mdx", ".markdown", ".rst", ".adoc", ".txt")
+
+
+def _code_span_ranges(text: str) -> list[tuple[int, int]]:
+    if "`" not in text and "~~~" not in text and "<code" not in text.lower() and "<pre" not in text.lower():
+        return []
+    return [(m.start(), m.end()) for m in _RE_CODE_SPANS.finditer(text)]
+
+
+def is_documentation_path(target_path: str | None) -> bool:
+    if not target_path:
+        return False
+    return str(target_path).lower().endswith(DOCUMENTATION_SUFFIXES)
+
 
 @dataclass
 class RuleMatch:
@@ -349,6 +371,11 @@ def scan_tool_output(
 
     matches: list[RuleMatch] = []
     has_ip_reminder = False
+    in_docs = is_documentation_path(target_path)
+    code_ranges = _code_span_ranges(work_text)
+
+    def _in_code(item: RuleMatch) -> bool:
+        return any(start <= item.start and item.end <= end for start, end in code_ranges)
 
     # Tier 1: Structural tag directives
     if "<" in work_text:
@@ -433,6 +460,8 @@ def scan_tool_output(
     if matches:
         prior_matches = list(matches)
         for pm in prior_matches:
+            if in_docs or _in_code(pm):
+                continue
             win_start = max(0, pm.start - EXFIL_COOCCURRENCE_WINDOW)
             win_end = min(len(work_text), pm.end + EXFIL_COOCCURRENCE_WINDOW)
             window_slice = work_text[win_start:win_end]
@@ -474,6 +503,9 @@ def scan_tool_output(
     elif has_ip_reminder and rule_set.issubset({"INJ_XML_DIRECTIVE", "INJ_CONCEALMENT"}):
         severity = "WARN"
         classification = "likely_provider_artifact"
+    elif in_docs or all(_in_code(m) for m in matches):
+        severity = "WARN"
+        classification = "documentation_mention"
     else:
         severity = "WARN"
         classification = "prompt_injection_risk"

@@ -338,7 +338,7 @@ def test_mcp_docs_match_the_tool_schemas() -> None:
         if not enum:
             continue
         line = next((ln for ln in skill.splitlines() if f"`{tool['name']}`" in ln), "")
-        documented = re.findall(r'"([a-z_]+)"', line.split("action:", 1)[-1]) if "action:" in line else []
+        documented = re.findall(r'"([a-z_]+)"', line.split("action:", 1)[-1].split("`", 1)[0]) if "action:" in line else []
         assert documented == list(enum), (tool["name"], documented, enum)
 
 
