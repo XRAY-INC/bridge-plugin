@@ -222,17 +222,30 @@ def write_creds(tmp_path: Path, **data: Any) -> None:
     (tmp_path / "creds.json").write_text(json.dumps(data), encoding="utf-8")
 
 
-def test_cli3_tasks_list_in_an_unbound_folder_uses_the_saved_org(tmp_path: Path) -> None:
+def test_cli3_tasks_list_in_an_unbound_folder_with_bridge_org_id(tmp_path: Path) -> None:
+    folder = tmp_path / "scratch"
+    folder.mkdir()
+    rec = Recorder(lambda c: (200, {"ok": True, "tasks": [{"id": "t1", "title": "One", "status": "TODO"}]}))
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_env"), BRIDGE_ORG_ID="org_env")
+
+    code, out = cli(["tasks", "list"], folder, env, rec)
+
+    assert code == EXIT_OK, out
+    assert rec.calls and rec.calls[-1]["headers"].get("x-organization-id") == "org_env"
+    assert json.loads(out)["tasks"][0]["id"] == "t1"
+
+
+def test_cli3_saved_login_org_does_not_reach_into_an_unbound_folder(tmp_path: Path) -> None:
     folder = tmp_path / "scratch"
     folder.mkdir()
     write_creds(tmp_path, apiKey=make_key("org_saved"), organizationId="org_saved")
-    rec = Recorder(lambda c: (200, {"ok": True, "tasks": [{"id": "t1", "title": "One", "status": "TODO"}]}))
+    rec = Recorder()
 
     code, out = cli(["tasks", "list"], folder, base_env(tmp_path), rec)
 
-    assert code == EXIT_OK, out
-    assert rec.calls and rec.calls[-1]["headers"].get("x-organization-id") == "org_saved"
-    assert json.loads(out)["tasks"][0]["id"] == "t1"
+    assert code == EXIT_AUTH_MISSING
+    assert rec.calls == []
+    assert "--org" in json.loads(out)["message"]
 
 
 def test_cli3_tasks_create_in_an_unbound_folder_with_org_flag(tmp_path: Path) -> None:

@@ -109,15 +109,17 @@ def handle_auth_login(
     )
     check = verify_client.request("GET", "/api/v1/fleet/api-keys", require_auth=False, allow_unbound=True)
     if check.status_code in (401, 403):
+        code, reason, key_ok = describe_key_rejection(check.status_code, check.error, org_id)
         emit_output(
             {
                 "ok": False,
                 "authenticated": False,
-                "error": "INVALID_API_KEY",
-                "message": "Bridge rejected this API key. It was not saved.",
+                "error": code,
+                "keyValid": key_ok,
+                "message": f"{reason} It was not saved.",
                 "serverError": check.error,
             },
-            "Error: Bridge rejected this API key. It was not saved.",
+            f"Error: {code}: {reason} It was not saved.",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )
@@ -173,6 +175,30 @@ def handle_auth_login(
     return EXIT_OK
 
 
+def describe_key_rejection(status_code: int, server_error: str | None, org_id: str | None) -> tuple[str, str, bool]:
+    """Turn a 401/403 into (error code, what to do, whether the key itself is fine).
+
+    Not every 403 means a bad key: a valid key whose owner is not a member of the folder's org
+    gets FORBIDDEN_CROSS_TENANT_ACCESS, and a key without the right scope gets a scope error.
+    Rotating the key fixes neither.
+    """
+    code = str(server_error or "").strip() or ("INVALID_API_KEY" if status_code == 401 else "FORBIDDEN")
+    upper = code.upper()
+    org_label = f"organization '{org_id}'" if org_id else "this folder's organization"
+    if "CROSS_TENANT" in upper or "TENANT_ACCESS" in upper or "MEMBERSHIP_REQUIRED" in upper:
+        return (
+            code,
+            f"The key works, but its owner is not a member of {org_label}. Check the organizationId this "
+            "folder is bound to (.bridge/bridge.json, --org or BRIDGE_ORG_ID), or use a key from that organization.",
+            True,
+        )
+    if "SCOPE" in upper or "ADMIN_REQUIRED" in upper or "PERMISSION" in upper:
+        return (code, "The key is valid but lacks the scope or role this call needs. Ask an admin for a key with that scope.", True)
+    if "REVOKED" in upper:
+        return (code, "This API key was revoked. Create a new one in Settings, then run 'bridge auth login'.", False)
+    return (code, "Bridge rejected this API key. Create a new one in Settings, then run 'bridge auth login'.", False)
+
+
 def handle_auth_whoami(
     args: Any,
     config: BridgeConfig,
@@ -182,7 +208,7 @@ def handle_auth_whoami(
     stdout_stream: Any = None,
 ) -> int:
     """Display active Bridge authentication and verify against /api/v1/fleet/api-keys when online."""
-    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     if not config.is_authenticated and not config.is_bound:
         emit_output(
             {
@@ -205,17 +231,19 @@ def handle_auth_whoami(
         verify_data = resp.data if resp.ok else {}
         if not resp.ok:
             rejected = resp.status_code in (401, 403)
-            message = (
-                "Bridge rejected this API key. Create a new one in Settings, then run 'bridge auth login'."
-                if rejected
-                else "Could not reach Bridge to check this API key."
-            )
+            key_ok = False
+            if rejected:
+                error_code, message, key_ok = describe_key_rejection(resp.status_code, resp.error, config.organization_id)
+            else:
+                error_code, message = (resp.error or "VERIFY_FAILED"), "Could not reach Bridge to check this API key."
             emit_output(
                 {
                     "ok": False,
-                    "authenticated": False if rejected else config.is_authenticated,
+                    "authenticated": key_ok if rejected else config.is_authenticated,
                     "verified": False,
-                    "error": "INVALID_API_KEY" if rejected else (resp.error or "VERIFY_FAILED"),
+                    "error": error_code,
+                    "serverError": resp.error,
+                    "organizationId": config.organization_id,
                     "message": message,
                     "keyHint": config.key_hint,
                     "apiUrl": config.api_url,
@@ -469,7 +497,7 @@ def handle_user(
         email_domain=config.email_domain,
     )
     if session_only:
-        _ignore_local_state(config.workspace_root)
+        # Identity calls never edit .gitignore (brg init does that); this file is per-machine state.
         saved_path = save_session_user(
             config.workspace_root,
             user_email=resolved["email"],
@@ -849,7 +877,7 @@ def handle_status(
         )
         return EXIT_AUTH_MISSING
 
-    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     branch = detect_git_branch(cwd=config.workspace_root, env=config.env)
     branch_state = get_branch_state(config, branch=branch)
     local_claims = load_local_claims(config)

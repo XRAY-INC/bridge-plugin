@@ -346,7 +346,7 @@ def render_status_bar(
     enabled = bool(sb_cfg.get("enabled", True))
 
     root = config.workspace_root
-    runtime = detect_runtime_context(cwd=root, env=config.env, explicit_agent=explicit_agent)
+    runtime = detect_runtime_context(cwd=root, env=config.env, explicit_agent=explicit_agent, api_key=config.api_key)
     work_bound = is_work_context(config)
     has_token = config.is_authenticated
 

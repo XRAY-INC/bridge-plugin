@@ -2990,7 +2990,7 @@ def _maybe_log_post_guard_seam(
     if client is None or not config.is_work_context or not config.is_authenticated:
         return
     try:
-        runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+        runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
         branch = detect_git_branch(cwd=config.workspace_root, env=config.env) or "main"
         repo = config.repository or runtime["repository"]
         rules_csv = ",".join(result.rule_ids)
@@ -3063,7 +3063,7 @@ def _maybe_escalate_afk_blocking_decision(
     if client is None or not config.is_work_context or not config.is_authenticated:
         return None
     try:
-        runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+        runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
         branch = detect_git_branch(cwd=config.workspace_root, env=config.env) or "main"
         repo = config.repository or runtime["repository"]
         branch_state = get_branch_state(config, branch=branch)
@@ -3708,7 +3708,7 @@ def handle_guard(
             harness_format=harness_format,
             stdout_stream=stdout_stream,
         )
-    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     current_agent = runtime["agentId"]
 
     # 1. File-editing tools (Edit, Write, MultiEdit, NotebookEdit, edit_file, write_file, replace_file_content, etc.)

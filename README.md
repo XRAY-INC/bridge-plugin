@@ -41,7 +41,8 @@ Works across **Claude Code**, **Claude Desktop**, **OpenAI Codex**, **Cursor**, 
 5. **Dual-Binary Ergonomics (`bridge` + `brg`) & Semantic Exit Codes (`0-4`):**
    - Primary binary `bridge` + zero-collision 3-character alias `brg`.
    - TTY renders aligned tables; non-TTY pipes or `--json` emit deterministic JSON on `stdout`.
-   - Exit codes: `0` (OK), `1` (Error), `2` (Concurrency/Decision Block), `3` (Auth Missing), `4` (Offline Spooled to `.bridge/spool.jsonl`).
+   - Exit codes: `0` (OK), `1` (Error, including `USAGE_ERROR` for a bad flag), `2` (Lease conflict or Decision block only), `3` (Auth Missing), `4` (Offline Spooled to `.bridge/spool.jsonl`).
+   - CI: an API key alone does not bind a folder. Set `BRIDGE_ORG_ID` next to `BRIDGE_API_KEY` (or commit `.bridge/bridge.json`), and `BRIDGE_API_URL` (alias `BRIDGE_URL`) to point at another Bridge server.
 
 ---
 

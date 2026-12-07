@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import sys
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -80,9 +82,10 @@ from .commands.tasks import (
     handle_tasks_verify,
 )
 from .config import USER_SHOW_WORDS, resolve_config
-from .mcp_server import run_stdio_server
+from .mcp_server import McpSession, run_stdio_server
 from .runtime import (
     EXIT_ERROR,
+    EXIT_OK,
     detect_runtime_context,
     emit_output,
 )
@@ -132,7 +135,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     login_p = auth_sub.add_parser("login", help="Save Bridge API key to ~/.config/bridge/credentials.json.")
     login_p.add_argument("--api-key", help="Bridge API key (xrkey_v1...) or '-' for stdin.")
-    login_p.add_argument("--url", help="Bridge API base URL.")
+    login_p.add_argument("--url", default=argparse.SUPPRESS, help="Bridge API base URL.")
     login_p.add_argument("--org", help="Default organization ID.")
     login_p.add_argument("--email", help="Developer email address.")
     login_p.add_argument("--json", action="store_true", default=False)
@@ -167,23 +170,23 @@ def build_parser() -> argparse.ArgumentParser:
         init_p = subparsers.add_parser(init_cmd, help="Bind repository or non-Git folder to Bridge by writing .bridge/bridge.json.")
         init_p.add_argument("--org", help="Bridge organization ID.")
         init_p.add_argument("--agency-org", dest="agency_org", help=argparse.SUPPRESS)
-        init_p.add_argument("--repo", help="Repository slug (owner/name or repo name).")
+        init_p.add_argument("--repo", default=argparse.SUPPRESS, help="Repository slug (owner/name or repo name).")
         init_p.add_argument("--project", help="Project name (syncs repo & client onto the Bridge project record when authenticated).")
         init_p.add_argument("--client", help="Client name (for client folders and delivery rollups).")
-        init_p.add_argument("--url", help="Bridge API URL.")
+        init_p.add_argument("--url", default=argparse.SUPPRESS, help="Bridge API URL.")
         init_p.add_argument("--no-setup", action="store_true", default=False, help="Skip automatic agent skill/MCP setup.")
         init_p.add_argument("--json", action="store_true", default=False)
 
     for proj_cmd in ("projects", "project"):
         proj_p = subparsers.add_parser(proj_cmd, help="List or update Bridge project records (/api/v1/projects).")
         proj_p.add_argument("--search", help="Filter projects by name, slug, or repo.")
-        proj_p.add_argument("--repo", help="Filter projects by repository.")
+        proj_p.add_argument("--repo", default=argparse.SUPPRESS, help="Filter projects by repository.")
         proj_p.add_argument("--json", action="store_true", default=False)
         proj_sub = proj_p.add_subparsers(dest="projects_action")
 
         proj_list = proj_sub.add_parser("list", help="List workspace projects.")
         proj_list.add_argument("--search", help="Filter projects by name, slug, or repo.")
-        proj_list.add_argument("--repo", help="Filter projects by repository.")
+        proj_list.add_argument("--repo", default=argparse.SUPPRESS, help="Filter projects by repository.")
         proj_list.add_argument("--json", action="store_true", default=False)
 
         for set_cmd in ("set", "upsert", "update", "bind"):
@@ -191,7 +194,7 @@ def build_parser() -> argparse.ArgumentParser:
             proj_set.add_argument("name", nargs="?", help="Project name (defaults to .bridge/bridge.json project).")
             proj_set.add_argument("--id", dest="project_id", help="Optional explicit project ID.")
             proj_set.add_argument("--slug", help="Optional project slug.")
-            proj_set.add_argument("--repo", help="Repository slug or name (defaults to current repo).")
+            proj_set.add_argument("--repo", default=argparse.SUPPRESS, help="Repository slug or name (defaults to current repo).")
             proj_set.add_argument("--client", help="Client name.")
             proj_set.add_argument("--description", help="Project description.")
             proj_set.add_argument("--json", action="store_true", default=False)
@@ -225,7 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     context_p.add_argument("--days", type=int, default=7, help="Lookback window in days (default: 7).")
     context_p.add_argument("--team", help="Optional team slug or ID filter.")
-    context_p.add_argument("--repo", help="Optional repository slug filter.")
+    context_p.add_argument("--repo", default=argparse.SUPPRESS, help="Optional repository slug filter.")
     context_p.add_argument("--json", action="store_true", default=False)
 
     briefs_p = subparsers.add_parser(
@@ -306,7 +309,7 @@ def build_parser() -> argparse.ArgumentParser:
         tag_p.add_argument("--job", help="Agent Job ID.")
         tag_p.add_argument("--branch", help="Git branch override.")
         tag_p.add_argument("--commit", help="Commit SHA override.")
-        tag_p.add_argument("--repo", help="Repository slug override.")
+        tag_p.add_argument("--repo", default=argparse.SUPPRESS, help="Repository slug override.")
         tag_p.add_argument("--agent", help="Agent ID override.")
         tag_p.add_argument("--confidence", type=int, help="Confidence (1-100).")
         tag_p.add_argument(
@@ -328,7 +331,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     seam_list_p = seam_sub.add_parser("list", help="List recent seams.")
     seam_list_p.add_argument("--tag", help="Filter by tag (WIN, DECISION, FRICTION, HANDOFF).")
-    seam_list_p.add_argument("--repo", help="Filter by repository slug.")
+    seam_list_p.add_argument("--repo", default=argparse.SUPPRESS, help="Filter by repository slug.")
     seam_list_p.add_argument("--project", help="Filter by project ID, slug, or name.")
     seam_list_p.add_argument("--task", help="Filter by task ID.")
     seam_list_p.add_argument(
@@ -431,7 +434,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Shorthand for --mode advisory (Default-Unless-Vetoed).",
     )
     dec_prop_p.add_argument("--scores", help="JSON array or comma-separated 'optIdx:critIdx:score[:rationale]' initial matrix scores.")
-    dec_prop_p.add_argument("--flow", "--flows", dest="flow", help="JSON array of Impact Flow Simulator nodes/edges or pipe-separated 'id:label:kind' nodes.")
+    dec_prop_p.add_argument(
+        "--flow",
+        "--flows",
+        dest="flow",
+        help=(
+            "Impact flow, sent as a Mermaid diagram: pipe-separated 'id:label[:kind]' steps (drawn in order), "
+            "or a JSON array of {title, mermaidSource} or {title, nodes:[{id,label}], edges:[{from,to,label}]}."
+        ),
+    )
     dec_prop_p.add_argument("--confidence", help="AI confidence score (0-100) or level (high, medium, low).")
     dec_prop_p.add_argument("--confidence-reason", dest="confidence_reason", help="Why AI holds that confidence level.")
     dec_prop_p.add_argument("--caveat", "--caveats", action="append", dest="caveats", help="AI caveat or risk note (repeatable or pipe-separated / JSON array).")
@@ -518,6 +529,8 @@ def build_parser() -> argparse.ArgumentParser:
     t_create_p.add_argument("--tier", default="UNVERIFIED", help="Initial verification tier.")
     t_create_p.add_argument("--proof", help="Optional verification proof note.")
     t_create_p.add_argument("--parent", dest="parent_id", default=None, help="Parent task ID or external tracker reference.")
+    t_create_p.add_argument("--project", help="Project name, slug, or ID (defaults to the project in .bridge/bridge.json).")
+    t_create_p.add_argument("--assignee", help="Teammate alias, email, or 'me' (resolved through the org roster).")
     t_create_p.add_argument("--json", action="store_true", default=False)
 
     t_start_p = tasks_sub.add_parser("start", help="Checkout feat/<taskId>-<slug> and bind branch -> taskId in .bridge/state.json.")
@@ -598,7 +611,7 @@ def build_parser() -> argparse.ArgumentParser:
     claim_p.add_argument("--ttl", default="30m", help="Lease duration (e.g. 30m, 1800s).")
     claim_p.add_argument("--reason", help="Reason for claiming scope.")
     claim_p.add_argument("--branch", help="Branch override.")
-    claim_p.add_argument("--repo", help="Repository override.")
+    claim_p.add_argument("--repo", default=argparse.SUPPRESS, help="Repository override.")
     claim_p.add_argument("--agent", help="Agent ID override.")
     claim_p.add_argument("--json", action="store_true", default=False)
 
@@ -606,13 +619,13 @@ def build_parser() -> argparse.ArgumentParser:
     release_p.add_argument("--lease-id", help="Specific lease ID to release.")
     release_p.add_argument("--all", action="store_true", help="Release all of this agent's claims.")
     release_p.add_argument("--everyone", action="store_true", help="Release every agent's claims in this repository.")
-    release_p.add_argument("--repo", help="Repository override.")
+    release_p.add_argument("--repo", default=argparse.SUPPRESS, help="Repository override.")
     release_p.add_argument("--agent", help="Agent ID override.")
     release_p.add_argument("--json", action="store_true", default=False)
 
     for claims_cmd in ("claims", "leases"):
         claims_p = subparsers.add_parser(claims_cmd, help="List active scope claims.")
-        claims_p.add_argument("--repo", help="Filter by repository.")
+        claims_p.add_argument("--repo", default=argparse.SUPPRESS, help="Filter by repository.")
         claims_p.add_argument("--json", action="store_true", default=False)
 
     wt_parser = subparsers.add_parser("worktree", help="Manage isolated Git worktrees (list, create, rm).")
@@ -634,7 +647,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_read = sp_sub.add_parser("read", help="Read working-memory scratchpad notes.")
     sp_read.add_argument("--topic", help="Filter by topic.")
-    sp_read.add_argument("--repo", help="Filter by repository.")
+    sp_read.add_argument("--repo", default=argparse.SUPPRESS, help="Filter by repository.")
     sp_read.add_argument("--limit", type=int, default=20)
     sp_read.add_argument("--json", action="store_true", default=False)
 
@@ -642,7 +655,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp_write.add_argument("topic", help="Note topic.")
     sp_write.add_argument("body", nargs="?", help="Markdown body (or '-' for stdin, or use --file).")
     sp_write.add_argument("--file", help="Read markdown body from file path (avoids shell backtick expansion).")
-    sp_write.add_argument("--repo", help="Repository override.")
+    sp_write.add_argument("--repo", default=argparse.SUPPRESS, help="Repository override.")
     sp_write.add_argument("--branch", help="Branch override.")
     sp_write.add_argument("--json", action="store_true", default=False)
 
@@ -657,7 +670,7 @@ def build_parser() -> argparse.ArgumentParser:
     mem_pin.add_argument("body", nargs="?", help="Markdown body (or '-' for stdin, or use --file).")
     mem_pin.add_argument("--body", dest="body_flag", help="Explicit markdown body flag.")
     mem_pin.add_argument("--file", help="Read markdown body from file path.")
-    mem_pin.add_argument("--url", help="Canonical deep-link URL.")
+    mem_pin.add_argument("--url", dest="pin_url", help="Canonical deep-link URL.")
     mem_pin.add_argument("--provider", default="bridge", help="Connector/provider slug (e.g. github, linear, zoom).")
     mem_pin.add_argument("--type", dest="resource_type", default="PLAYBOOK", help="Resource type (PLAYBOOK, RUNBOOK, DOC, SCHEMA).")
     mem_pin.add_argument(
@@ -673,7 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
     handoff_p.add_argument("--topic", help="Optional scratchpad topic.")
     handoff_p.add_argument("--task", help="Optional task ID.")
     handoff_p.add_argument("--branch", help="Optional branch override.")
-    handoff_p.add_argument("--repo", help="Optional repository override.")
+    handoff_p.add_argument("--repo", default=argparse.SUPPRESS, help="Optional repository override.")
     handoff_p.add_argument("--json", action="store_true", default=False)
 
     # 7. Local Safety & Unattended AFK Guard: savepoint, undo, rollback, freeze, unfreeze, guard
@@ -868,10 +881,29 @@ def run_cli(
         parser.print_help(file=stdout_stream or sys.stdout)
         return EXIT_ERROR
 
+    usage_err = io.StringIO()
     try:
-        args = parser.parse_args(cleaned_args)
+        with contextlib.redirect_stderr(usage_err):
+            args = parser.parse_args(cleaned_args)
     except SystemExit as exc:
-        return int(exc.code) if isinstance(exc.code, int) else EXIT_ERROR
+        err_text = usage_err.getvalue()
+        if err_text:
+            sys.stderr.write(err_text)
+        if exc.code in (0, None):
+            return EXIT_OK
+        # argparse exits 2 on a usage error, but exit 2 means "a lease or decision blocks you,
+        # stop". A mistyped flag is an ordinary error: exit 1, with JSON for agents.
+        lines = [line for line in err_text.strip().splitlines() if line.strip()]
+        message = lines[-1] if lines else "Invalid command line."
+        if ": error: " in message:
+            message = message.split(": error: ", 1)[1]
+        emit_output(
+            {"ok": False, "error": "USAGE_ERROR", "message": message, "usage": "\n".join(lines[:-1]) or None},
+            f"Error: USAGE_ERROR: {message}",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_ERROR
 
     args.json = force_json
     args.internal = force_internal or bool(getattr(args, "internal", False))
@@ -895,7 +927,7 @@ def run_cli(
     )
     if getattr(args, "internal", False):
         config = config.for_agency()
-    runtime = detect_runtime_context(cwd=config.workspace_root, env=env)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=env, api_key=config.api_key)
     client = BridgeClient(config, agent_id=runtime["agentId"], transport=transport, env=env)
 
     cmd = getattr(args, "command", None)
@@ -1156,7 +1188,20 @@ def run_cli(
         )
 
     if cmd == "mcp":
-        return run_stdio_server(stdin_stream=stdin_stream, stdout_stream=stdout_stream, config=config, client=client)
+        # Re-resolved per request (see McpSession): the flags given here pin only what they name.
+        session = McpSession(
+            cwd=effective_cwd,
+            env=env,
+            explicit_url=getattr(args, "url", None),
+            explicit_api_key=getattr(args, "global_api_key", None),
+            explicit_org=getattr(args, "org", None),
+            explicit_agency_org=getattr(args, "agency_org", None),
+            explicit_repo=getattr(args, "repo", None),
+            explicit_user=getattr(args, "global_user", None),
+            transport=transport,
+            internal=bool(getattr(args, "internal", False)),
+        )
+        return run_stdio_server(stdin_stream=stdin_stream, stdout_stream=stdout_stream, session=session)
 
     emit_output(
         {"ok": False, "error": "UNKNOWN_COMMAND", "command": cmd},

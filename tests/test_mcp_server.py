@@ -191,7 +191,7 @@ def _make_mcp_fixture(tmp_path: Path) -> tuple[Any, BridgeClient]:
 
 
 def test_mcp_schema_token_budget_under_900_tokens() -> None:
-    """Verify the consolidated tools, 3 resources, and 3 prompts stay strictly under 900 estimated tokens."""
+    """Verify the consolidated tools, 3 resources, and 3 prompts stay strictly under 1300 estimated tokens (900 before audit CLI-40 declared every field the handlers read, plus cwd/org)."""
     assert len(MCP_RESOURCES) == 3
     assert len(MCP_PROMPTS) == 3
     assert len(MCP_TOOLS) == 8
@@ -208,7 +208,7 @@ def test_mcp_schema_token_budget_under_900_tokens() -> None:
     ]
     serialized = json.dumps(MCP_TOOLS, separators=(",", ":"))
     estimated_tokens = len(serialized) // 4
-    assert estimated_tokens < 900, f"Tool schema token count {estimated_tokens} exceeds 900-token budget"
+    assert estimated_tokens < 1300, f"Tool schema token count {estimated_tokens} exceeds 1300-token budget"
 
 
 def test_mcp_resources_prompts_and_eight_tools(tmp_path: Path) -> None:

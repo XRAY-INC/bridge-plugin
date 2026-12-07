@@ -23,6 +23,12 @@ from .runtime import (
 )
 
 
+def is_block_error_code(code: str | None) -> bool:
+    """True for the error codes that mean a lease or a decision blocks the caller (exit 2)."""
+    upper = str(code or "").upper()
+    return bool(upper) and ("LEASE" in upper or "BLOCKED" in upper or upper in ("CONFLICT", "SCOPE_CONFLICT", "CLAIM_CONFLICT"))
+
+
 @dataclass
 class BridgeResponse:
     """Structured result from a Bridge API call or offline spool fallback."""
@@ -256,10 +262,12 @@ class BridgeClient:
             return EXIT_OK
         if status_code in (401, 403):
             return EXIT_AUTH_MISSING
-        if status_code == 409:
-            return EXIT_CONCURRENCY_BLOCK
+        # Exit 2 means "stop: a lease or a decision blocks you". Only those errors get it; a
+        # duplicate ticket key (409 TICKET_KEY_ALREADY_EXISTS) is an ordinary failure (exit 1).
         err_code = str(parsed.get("error") or "").upper()
-        if "CONFLICT" in err_code or "BLOCKED" in err_code:
+        if is_block_error_code(err_code):
+            return EXIT_CONCURRENCY_BLOCK
+        if status_code == 409 and not err_code:
             return EXIT_CONCURRENCY_BLOCK
         return EXIT_ERROR
 

@@ -16,11 +16,20 @@ Use this skill when driving **Bridge (`https://bridge.xray.tech`)** from a termi
 1. **CLI Flags:** `--url`, `--org`, `--repo`, `--api-key`, `--json`
 2. **Environment Variables:**
    - `BRIDGE_API_KEY` (token format: `xrkey_v1.<payload>.<sig>`)
-   - `BRIDGE_URL` (defaults to `https://bridge.xray.tech`)
+   - `BRIDGE_API_URL` (defaults to `https://bridge.xray.tech`; `BRIDGE_URL` is accepted as an alias, and `BRIDGE_API_URL` wins when both are set). Write results include the `apiUrl` they were sent to.
    - `BRIDGE_ORG_ID`
    - `BRIDGE_REPO` (`owner/name`)
 3. **Repository Binding (`.bridge/bridge.json`, with legacy `.bridge.json` fallback):** Created via `brg init` or `brg link`.
 4. **User Credentials (`~/.config/bridge/credentials.json`):** Saved via `brg auth login` (`0600` permissions).
+
+**CI and other unbound folders.** An API key alone does not bind a folder: without `.bridge/bridge.json`, seams, claims and other session telemetry are refused with exit `3` (`LOCAL_WORKSPACE_UNBOUND`). In CI, set `BRIDGE_ORG_ID` next to `BRIDGE_API_KEY` (or commit `.bridge/bridge.json`). Explicit task calls (`brg tasks list`, `brg tasks create`) also work outside a bound folder when an organization is known from `--org`, `BRIDGE_ORG_ID`, the org saved by `brg auth login`, or the key itself.
+
+```yaml
+# GitHub Actions
+env:
+  BRIDGE_API_KEY: ${{ secrets.BRIDGE_API_KEY }}
+  BRIDGE_ORG_ID: ${{ vars.BRIDGE_ORG_ID }}
+```
 
 ```bash
 # Authenticate and verify key against Bridge
@@ -52,8 +61,8 @@ brg user --roster                            # View organization roster aliases 
 | Exit Code | Constant | Meaning | Agent Action |
 | :--- | :--- | :--- | :--- |
 | `0` | `EXIT_OK` | Command succeeded | Parse JSON from `stdout`. |
-| `1` | `EXIT_ERROR` | Validation or API error | Inspect `.error` and `.message` in JSON output. |
-| `2` | `EXIT_CONCURRENCY_BLOCK` | **Governance / Lease Block** | **STOP.** Overlapping `FleetLease` (`409`) or task `BLOCKED_ON_DECISION`. |
+| `1` | `EXIT_ERROR` | Validation, API or usage error | Inspect `.error` and `.message` in JSON output. A bad flag or missing argument prints `{"ok":false,"error":"USAGE_ERROR",...}` on `stdout`. Any other `409` (e.g. `TICKET_KEY_ALREADY_EXISTS`) is exit 1 too. |
+| `2` | `EXIT_CONCURRENCY_BLOCK` | **Governance / Lease Block** | **STOP.** Overlapping `FleetLease` (`LEASE_CONFLICT`) or task `BLOCKED_ON_DECISION`. Nothing else exits 2. |
 | `3` | `EXIT_AUTH_MISSING` | Missing/invalid auth or `.bridge.json` | Run `brg auth whoami` or `brg init`. |
 | `4` | `EXIT_OFFLINE_SPOOLED` | Queued to `.bridge/spool.jsonl` | Safe to continue; replay later with `brg seam flush`. |
 
@@ -93,7 +102,10 @@ brg status-bar --reset
 # List workspace tasks
 brg tasks list --status IN_PROGRESS --json
 
-# Checkout feat/<taskId>-<slug> (or --worktree) and bind branch -> taskId in .bridge/state.json
+# Create a task filed under a project (defaults to the bound project) and assigned to a teammate (roster alias, email or 'me')
+brg tasks create "Add PKCE to OAuth login" --project "Web App" --assignee alice
+
+# Checkout feat/<taskId>-<slug> (or --worktree, which also copies .bridge/bridge.json into the worktree) and bind branch -> taskId in .bridge/state.json
 brg tasks start <taskId> --slug oauth-pkce
 
 # Submit a bounded <=280 char verification fact for two-sided task reconciliation
@@ -102,12 +114,14 @@ brg tasks verify <taskId> "Verified PKCE token exchange in vitest suite (14/14 p
 # Claim and complete dispatched agent jobs
 brg jobs list --status QUEUED --json
 brg jobs claim <jobId> --globs "src/auth/*" --ttl 30
-brg jobs complete <jobId> --pr "https://github.com/org/repo/pull/42" --commit "$(git rev-parse HEAD)"
+brg jobs complete <jobId> --pr "https://github.com/org/repo/pull/42" --commit "$(git rev-parse HEAD)"   # --pr and --commit are optional
 ```
 
 ### Cross-Worktree Scope Leases & Git Worktrees
 ```bash
-# Reserve file/directory globs (exits 2 on 409 overlap with another agent)
+# Reserve file/directory globs (exits 2 on 409 overlap with another agent).
+# If Bridge fails to record the claim for any other reason, it exits 1 with "remote": false and a warning:
+# the claim is then local to this machine and teammates cannot see it.
 brg claim "src/auth/*" "src/middleware/*" --ttl 30m --reason "OAuth PKCE implementation"
 
 # List active claims in the repository
@@ -128,7 +142,8 @@ brg worktree rm oauth-pkce
 brg decide list --status OPEN --json
 brg decide show <decisionId> --json
 
-# Check if current task is blocked by an open BLOCKING decision (exits 2 if blocked; exits 0 if only ADVISORY decisions are open)
+# Check if current task is blocked by an open BLOCKING decision (exits 2 if blocked; exits 0 if only ADVISORY decisions are open).
+# With no bound task it checks this folder's project (or repository) only, not every card in the org.
 brg decide check --json
 
 # Propose & distribute a 1-Click Decision Card with AI confidence, caveats & extra context
@@ -182,7 +197,8 @@ brg seam edit last "Updated summary with PR #418 benchmark numbers"
 brg seam edit <seamId> --project "Q4 Revenue Enablement" --bind-repo
 brg seam edit last --at 2026-10-15 --historical
 brg seam retract last
-brg seam list --limit 20 --json
+brg seam list --limit 20 --json             # org-wide by default
+brg seam list --repo web-app --json         # repo filter: case-insensitive, matches owner/web-app too
 brg seam list --historical true --json
 brg seam flush --json
 

@@ -98,6 +98,14 @@ def emit_output(
         flush_fn()
 
 
+def format_response_error(data: Mapping[str, Any] | None, error: str | None = None) -> str:
+    """One line for a failed request: `Error: <error>: <message>`."""
+    payload = data if isinstance(data, Mapping) else {}
+    code = str(error or payload.get("error") or "REQUEST_FAILED")
+    message = str(payload.get("message") or "").strip()
+    return f"Error: {code}: {message}" if message else f"Error: {code}"
+
+
 def resolve_stdin_or_arg(value: str | None, stdin_stream: Any = None) -> str:
     """Resolve '-' from stdin or return the stripped argument string."""
     if value == "-":
@@ -313,14 +321,26 @@ def _resolve_api_key_label(
     return None
 
 
+_UNSET: Any = object()
+
+
 def detect_runtime_context(
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
     explicit_agent: str | None = None,
+    *,
+    api_key: Any = _UNSET,
 ) -> dict[str, Any]:
-    """Auto-fingerprint AI coding agent harness, custom API key name, and CI runner environment."""
+    """Auto-fingerprint AI coding agent harness, custom API key name, and CI runner environment.
+
+    Pass `api_key` (the resolved `config.api_key`, even when None) so the key label comes from the
+    key actually in use, not from whichever key the env, legacy files or credentials hold.
+    """
     environ = env if env is not None else os.environ
-    key_label = _resolve_api_key_label(cwd=cwd, env=environ)
+    if api_key is _UNSET:
+        key_label = _resolve_api_key_label(cwd=cwd, env=environ)
+    else:
+        key_label = _extract_key_label(api_key)
 
     # 1. Detect AI Agent / Key Identity
     agent_id = (explicit_agent or environ.get("BRIDGE_AGENT_ID") or "").strip()

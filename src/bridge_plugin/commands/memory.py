@@ -84,7 +84,7 @@ def handle_scratchpad_write(
         )
         return EXIT_ERROR
 
-    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     branch = getattr(args, "branch", None) or detect_git_branch(cwd=config.workspace_root, env=config.env)
     commit_sha = detect_git_commit_sha(cwd=config.workspace_root, env=config.env)
     repo = getattr(args, "repo", None) or config.repository or runtime["repository"]
@@ -151,7 +151,7 @@ def handle_handoff(
         )
         return EXIT_ERROR
 
-    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     branch = getattr(args, "branch", None) or detect_git_branch(cwd=config.workspace_root, env=config.env)
     commit_sha = detect_git_commit_sha(cwd=config.workspace_root, env=config.env)
     branch_state = get_branch_state(config, branch=branch)
@@ -323,7 +323,7 @@ def handle_memory_pin(
     resource_type = str(getattr(args, "resource_type", None) or "PLAYBOOK").strip().upper()
     pillar = str(getattr(args, "pillar", None) or "PROCEDURAL_GUARDRAIL").strip().upper()
     slug = title.lower().replace(" ", "-").replace("/", "-")[:48]
-    url = str(getattr(args, "url", None) or f"https://bridge.xray.tech/knowledge#{slug}").strip()
+    url = str(getattr(args, "pin_url", None) or f"https://bridge.xray.tech/knowledge#{slug}").strip()
 
     pin_entry: dict[str, Any] = {
         "title": title,

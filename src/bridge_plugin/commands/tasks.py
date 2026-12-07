@@ -8,8 +8,16 @@ from pathlib import Path
 from typing import Any
 
 from ..client import BridgeClient
-from ..config import BridgeConfig, bind_branch_state, get_branch_state
+from ..config import (
+    BridgeConfig,
+    bind_branch_state,
+    get_branch_state,
+    hydrate_worktree_config,
+    normalize_team_roster,
+    save_cached_roster,
+)
 from ..runtime import (
+    EXIT_AUTH_MISSING,
     EXIT_CONCURRENCY_BLOCK,
     EXIT_ERROR,
     EXIT_OK,
@@ -18,6 +26,7 @@ from ..runtime import (
     detect_git_commit_sha,
     detect_runtime_context,
     emit_output,
+    format_response_error,
     format_table,
     resolve_stdin_or_arg,
 )
@@ -28,15 +37,42 @@ def _slugify(text: str, max_len: int = 36) -> str:
     return (cleaned[:max_len].rstrip("-")) or "work"
 
 
+def _unbound_task_error(config: BridgeConfig) -> dict[str, Any] | None:
+    """Refusal for an explicit task call from an unbound folder, saying how to make one.
+
+    `--org` and BRIDGE_ORG_ID already make the call explicit (they bind the call, not the
+    folder). The org saved by `brg auth login` is deliberately not used: a personal folder must
+    not reach the work organization just because this machine is logged in.
+    """
+    if config.is_work_context:
+        return None
+    repo_label = config.repository or config.workspace_root.name
+    return {
+        "ok": False,
+        "localOnly": True,
+        "mode": "LOCAL",
+        "repository": repo_label,
+        "error": "LOCAL_WORKSPACE_UNBOUND",
+        "message": (
+            f"'{repo_label}' is not bound to Bridge. For a one-off task call, pass --org <organizationId> "
+            "(or set BRIDGE_ORG_ID) with your API key; to bind this folder, run 'brg init'."
+        ),
+    }
+
+
 def handle_tasks_list(
     args: Any,
-    _config: BridgeConfig,
+    config: BridgeConfig,
     client: BridgeClient,
     *,
     force_json: bool = False,
     stdout_stream: Any = None,
 ) -> int:
     """List workspace tasks from /api/v1/tasks."""
+    refusal = _unbound_task_error(config)
+    if refusal is not None:
+        emit_output(refusal, format_response_error(refusal), force_json=force_json, stdout_stream=stdout_stream)
+        return EXIT_AUTH_MISSING
     resp = client.request("GET", "/api/v1/tasks")
     tasks = resp.data.get("tasks", []) if isinstance(resp.data.get("tasks"), list) else []
     status_filter = str(getattr(args, "status", "") or "").strip().upper()
@@ -63,9 +99,57 @@ def handle_tasks_list(
         if isinstance(t, dict)
     ]
     payload = {**resp.data, "tasks": tasks}
-    table = format_table(["ID", "STATUS", "VERIFICATION", "SOURCE", "TITLE"], rows)
+    table = (
+        format_table(["ID", "STATUS", "VERIFICATION", "SOURCE", "TITLE"], rows)
+        if resp.ok
+        else format_response_error(resp.data, resp.error)
+    )
     emit_output(payload, table, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
+
+
+def _resolve_assignee(
+    raw: str,
+    config: BridgeConfig,
+    client: BridgeClient,
+) -> str | None:
+    """Resolve `--assignee` (alias, email, mailbox, `me`, or a membership id) to a membership id.
+
+    The server takes `assigneeMembershipId` and silently drops one it can't find in the org, so
+    the CLI resolves it through the roster (cached, then /api/v1/fleet/context) and refuses
+    anything it can't match.
+    """
+    want = raw.strip().lower()
+    if want == "me":
+        want = (config.user_email or config.user_alias or "").strip().lower()
+        if not want:
+            return None
+
+    def _match(roster: dict[str, dict[str, str]]) -> str | None:
+        for key, entry in roster.items():
+            mid = str(entry.get("membershipId") or "").strip()
+            if not mid:
+                continue
+            email = str(entry.get("email") or "").strip().lower()
+            if want in (key, mid.lower(), email, str(entry.get("alias") or "").lower()):
+                return mid
+        return None
+
+    found = _match(dict(config.team_roster))
+    if found:
+        return found
+    params: dict[str, Any] = {"days": 1}
+    if config.organization_id:
+        params["organizationId"] = config.organization_id
+    resp = client.request("GET", "/api/v1/fleet/context", params=params)
+    raw_roster = resp.data.get("teamRoster") if resp.ok and isinstance(resp.data, dict) else None
+    if raw_roster:
+        try:
+            save_cached_roster(config.workspace_root, raw_roster)
+        except Exception:
+            pass
+        return _match(normalize_team_roster(raw_roster))
+    return None
 
 
 def handle_tasks_create(
@@ -95,6 +179,29 @@ def handle_tasks_create(
     tier = str(getattr(args, "tier", "UNVERIFIED") or "UNVERIFIED").strip().upper()
     proof = getattr(args, "proof", None)
 
+    refusal = _unbound_task_error(config)
+    if refusal is not None:
+        emit_output(refusal, format_response_error(refusal), force_json=force_json, stdout_stream=stdout_stream)
+        return EXIT_AUTH_MISSING
+
+    assignee_raw = str(getattr(args, "assignee", None) or "").strip()
+    assignee_id: str | None = None
+    if assignee_raw:
+        assignee_id = _resolve_assignee(assignee_raw, config, client)
+        if not assignee_id:
+            emit_output(
+                {
+                    "ok": False,
+                    "error": "ASSIGNEE_NOT_FOUND",
+                    "assignee": assignee_raw,
+                    "message": f"No teammate '{assignee_raw}' in this organization's roster. See 'brg user --roster'.",
+                },
+                f"Error: ASSIGNEE_NOT_FOUND: no teammate '{assignee_raw}' in the roster (see 'brg user --roster').",
+                force_json=force_json,
+                stdout_stream=stdout_stream,
+            )
+            return EXIT_ERROR
+
     branch = detect_git_branch(cwd=config.workspace_root)
     commit_sha = detect_git_commit_sha(cwd=config.workspace_root)
     repo = config.repository or "workspace-repo"
@@ -123,6 +230,14 @@ def handle_tasks_create(
     if parent_id:
         body["parentTaskId"] = str(parent_id).strip()
         body["externalParentRef"] = str(parent_id).strip()
+    project = str(getattr(args, "project", None) or config.project_name or "").strip()
+    if project:
+        body["project"] = project[:160]
+    if config.config_path is not None and config.repository:
+        # Only a bound folder's repository: a scratch folder's name is not a repository.
+        body["repository"] = str(config.repository)[:160]
+    if assignee_id:
+        body["assigneeMembershipId"] = assignee_id
     if config.organization_id:
         body["organizationId"] = config.organization_id
 
@@ -139,13 +254,14 @@ def handle_tasks_create(
         **resp.data,
         "taskId": task_id,
         "idempotencyKey": idempotency_key,
+        "apiUrl": config.api_url,
     }
     human = (
         f"[SPOOLED] Queued task creation: {title.strip()}"
         if resp.spooled
         else f"Created task {task_id}: {title.strip()}"
         if resp.ok
-        else f"Error creating task: {resp.error}"
+        else f"Error creating task: {format_response_error(resp.data, resp.error)[len('Error: '):]}"
     )
     emit_output(out, human, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
@@ -190,7 +306,7 @@ def handle_tasks_update(
 
     resp = client.request("PATCH", "/api/v1/tasks", json_body=body)
     task_obj = resp.data.get("task") if isinstance(resp.data.get("task"), dict) else {}
-    out = {**resp.data, "taskId": task_obj.get("id") or task_id}
+    out = {**resp.data, "taskId": task_obj.get("id") or task_id, "apiUrl": config.api_url}
     human = (
         f"Updated task {task_id} (status={task_obj.get('status') or body.get('status', 'unchanged')}, parent={task_obj.get('externalParentRef') or body.get('externalParentRef')})"
         if resp.ok
@@ -371,6 +487,7 @@ def handle_tasks_start(
                 check=False,
             )
             worktree_path = str(wt_dir)
+            hydrate_worktree_config(config, wt_dir)
         else:
             res = subprocess.run(
                 ["git", "checkout", "-b", branch_name],
@@ -540,7 +657,11 @@ def handle_jobs_list(
         for j in jobs
         if isinstance(j, dict)
     ]
-    table = format_table(["JOB_ID", "STATUS", "TASK_ID", "HARNESS", "CLAIMED_GLOBS"], rows)
+    table = (
+        format_table(["JOB_ID", "STATUS", "TASK_ID", "HARNESS", "CLAIMED_GLOBS"], rows)
+        if resp.ok
+        else format_response_error(resp.data, resp.error)
+    )
     emit_output(resp.data, table, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
 
@@ -658,6 +779,7 @@ def handle_jobs_claim(
         cwd=config.workspace_root,
         env=config.env,
         explicit_agent=getattr(args, "agent", None),
+        api_key=config.api_key,
     )
     branch = getattr(args, "branch", None) or detect_git_branch(cwd=config.workspace_root, env=config.env)
     raw_globs = getattr(args, "globs", None) or "src/**"
@@ -717,7 +839,7 @@ def handle_jobs_complete(
         )
         return EXIT_ERROR
 
-    runtime = detect_runtime_context(cwd=config.workspace_root)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     files_raw = getattr(args, "files", None) or ""
     files_modified = [f.strip() for f in str(files_raw).split(",") if f.strip()]
 
@@ -725,14 +847,19 @@ def handle_jobs_complete(
         "action": "complete",
         "jobId": job_id,
         "agentId": runtime["agentId"],
-        "commitSha": getattr(args, "commit", None) or runtime["commitSha"],
-        "prUrl": getattr(args, "pr", None),
         "receiptSummary": {
             "filesModified": files_modified,
             "verificationPassed": not bool(getattr(args, "failed", False)),
             "notes": getattr(args, "notes", None) or "Completed via bridge CLI",
         },
     }
+    # The server's fields are `.optional()`, not `.nullable()`: an absent value is left out, never null.
+    commit_sha = getattr(args, "commit", None) or runtime["commitSha"]
+    if commit_sha:
+        body["commitSha"] = str(commit_sha)
+    pr_url = getattr(args, "pr", None)
+    if pr_url:
+        body["prUrl"] = str(pr_url)
     if config.organization_id:
         body["organizationId"] = config.organization_id
 
@@ -742,7 +869,7 @@ def handle_jobs_complete(
         if resp.ok
         else f"Error completing job {job_id}: {resp.error}"
     )
-    emit_output(resp.data, human, force_json=force_json, stdout_stream=stdout_stream)
+    emit_output({**resp.data, "apiUrl": config.api_url}, human, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
 
 

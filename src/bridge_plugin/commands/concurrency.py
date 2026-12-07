@@ -12,12 +12,11 @@ from pathlib import Path
 from typing import Any
 
 from ..client import BridgeClient
-from ..config import BridgeConfig, load_local_claims, save_local_claims
+from ..config import BridgeConfig, hydrate_worktree_config, load_local_claims, save_local_claims
 from ..runtime import (
     EXIT_CONCURRENCY_BLOCK,
     EXIT_ERROR,
     EXIT_OK,
-    copy_file_safe,
     detect_git_branch,
     detect_runtime_context,
     emit_output,
@@ -80,6 +79,7 @@ def handle_claim(
         cwd=config.workspace_root,
         env=config.env,
         explicit_agent=getattr(args, "agent", None),
+        api_key=config.api_key,
     )
     agent_id = runtime["agentId"]
     branch = getattr(args, "branch", None) or detect_git_branch(cwd=config.workspace_root, env=config.env)
@@ -111,7 +111,11 @@ def handle_claim(
 
     # 2. If work-bound and authenticated/bound, synchronize with /api/v1/fleet/leases
     remote_lease: dict[str, Any] | None = None
+    remote_attempted = False
+    remote_recorded = False
+    remote_failure: dict[str, Any] | None = None
     if config.is_work_context and (config.is_authenticated or config.is_bound):
+        remote_attempted = True
         body: dict[str, Any] = {
             "action": "claim",
             "repository": repo,
@@ -137,8 +141,16 @@ def handle_claim(
                 stdout_stream=stdout_stream,
             )
             return EXIT_CONCURRENCY_BLOCK
-        if resp.ok and isinstance(resp.data.get("lease"), dict):
-            remote_lease = resp.data["lease"]
+        if resp.ok:
+            remote_recorded = True
+            if isinstance(resp.data.get("lease"), dict):
+                remote_lease = resp.data["lease"]
+        else:
+            remote_failure = {
+                "status": resp.status_code,
+                "error": resp.error or resp.data.get("error") or "REMOTE_CLAIM_FAILED",
+                "message": resp.data.get("message"),
+            }
 
     now = datetime.now(timezone.utc)
     expires_at = now + timedelta(seconds=ttl_seconds)
@@ -162,23 +174,35 @@ def handle_claim(
 
     sb_line = format_status_bar_line(config)
     payload = {
-        "ok": True,
+        "ok": remote_failure is None,
+        "remote": remote_recorded,
         "lease": lease_record,
         "claimedGlobs": globs,
         "agentId": agent_id,
         "ttlSeconds": ttl_seconds,
         "statusBar": sb_line,
+        "apiUrl": config.api_url if remote_attempted else None,
     }
-    emit_output(
-        payload,
-        [
-            f"Claimed {', '.join(globs)} for agent '{agent_id}' on {repo}:{branch} (TTL: {ttl_seconds // 60}m).",
-            *([sb_line] if sb_line else []),
-        ],
-        force_json=force_json,
-        stdout_stream=stdout_stream,
-    )
-    return EXIT_OK
+    human = [
+        f"Claimed {', '.join(globs)} for agent '{agent_id}' on {repo}:{branch} (TTL: {ttl_seconds // 60}m).",
+        *([sb_line] if sb_line else []),
+    ]
+    if remote_failure is not None:
+        # A claim teammates can't see is not a claim: say so and exit 1, keeping the local
+        # record so other worktrees on this machine still see it.
+        warning = (
+            "Bridge did not record this claim "
+            f"({remote_failure['error']}{': ' + str(remote_failure['message']) if remote_failure.get('message') else ''}); "
+            "it is local to this machine only, so teammates will not see it. Retry 'brg claim' when Bridge is reachable."
+        )
+        payload["error"] = "REMOTE_CLAIM_FAILED"
+        payload["warning"] = warning
+        payload["remoteError"] = remote_failure
+        human = [f"Warning: {warning}", *human]
+    if payload["apiUrl"] is None:
+        payload.pop("apiUrl")
+    emit_output(payload, human, force_json=force_json, stdout_stream=stdout_stream)
+    return EXIT_OK if remote_failure is None else EXIT_ERROR
 
 
 def handle_release(
@@ -194,6 +218,7 @@ def handle_release(
         cwd=config.workspace_root,
         env=config.env,
         explicit_agent=getattr(args, "agent", None),
+        api_key=config.api_key,
     )
     agent_id = runtime["agentId"]
     lease_id = getattr(args, "lease_id", None)
@@ -384,15 +409,16 @@ def handle_worktree(
                 errors="replace",
                 check=False,
             )
-        # Hydrate .bridge.json into the linked worktree if present
-        if config.config_path and config.config_path.is_file() and wt_path.is_dir():
-            copy_file_safe(config.config_path, wt_path / config.config_path.name)
+        # Bind the linked worktree: copy the project config to the same relative path
+        # (.bridge/bridge.json), where discovery inside the worktree will find it.
+        hydrated = hydrate_worktree_config(config, wt_path)
 
         payload = {
             "ok": True,
             "slug": slug,
             "branch": branch,
             "worktreePath": str(wt_path),
+            "configPath": str(hydrated) if hydrated else None,
         }
         emit_output(
             payload,

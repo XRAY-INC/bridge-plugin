@@ -52,6 +52,9 @@ def normalize_team_roster(raw_roster: Any) -> dict[str, dict[str, str]]:
                 alias = str(val.get("alias") or val.get("handle") or alias_key).strip().lower()
                 name = str(val.get("name") or alias.replace(".", " ").replace("-", " ").title()).strip()
                 entry = {"alias": alias, "name": name, "email": email}
+                membership_id = str(val.get("membershipId") or "").strip()
+                if membership_id:
+                    entry["membershipId"] = membership_id
                 roster_map[alias_key] = entry
                 roster_map[alias] = entry
                 if email and "@" in email:
@@ -69,6 +72,9 @@ def normalize_team_roster(raw_roster: Any) -> dict[str, dict[str, str]]:
                 continue
             name = str(item.get("name") or alias.replace(".", " ").replace("-", " ").title()).strip()
             entry = {"alias": alias, "name": name, "email": email}
+            membership_id = str(item.get("membershipId") or "").strip()
+            if membership_id:
+                entry["membershipId"] = membership_id
             roster_map[alias] = entry
             if local_part:
                 roster_map.setdefault(local_part, entry)
@@ -904,6 +910,32 @@ def update_project_config_fields(
     return target_path
 
 
+def hydrate_worktree_config(config: "BridgeConfig", worktree_path: Path) -> Path | None:
+    """Copy the bound project config into a new linked worktree at the same relative path.
+
+    Discovery stops at the worktree's own `.git`, so the copy must sit where
+    `find_project_config_file` looks (`.bridge/bridge.json`, not `<wt>/bridge.json`). A config the
+    worktree already has (committed) is left alone.
+    """
+    src = config.config_path
+    if src is None or not src.is_file() or not worktree_path.is_dir():
+        return None
+    try:
+        rel = src.resolve().relative_to(config.workspace_root.resolve())
+    except ValueError:
+        rel = Path(CANONICAL_PROJECT_CONFIG_RELPATH)
+    if str(rel) not in PROJECT_CONFIG_FILENAMES:
+        rel = Path(CANONICAL_PROJECT_CONFIG_RELPATH)
+    dst = worktree_path / rel
+    if dst.exists():
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    from .runtime import copy_file_safe
+
+    copy_file_safe(src, dst)
+    return dst
+
+
 def find_project_config_file(start_dir: Path | None = None) -> Path | None:
     """Walk up from start_dir to locate .bridge.json or .workspace-project.json.
 
@@ -1267,6 +1299,7 @@ def resolve_config(
     api_url = (
         explicit_url
         or environ.get("BRIDGE_API_URL")
+        or environ.get("BRIDGE_URL")
         or environ.get("WORKSPACE_API_URL")
         or file_data.get("apiUrl")
         or creds.get("apiUrl")

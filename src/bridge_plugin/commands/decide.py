@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from typing import Any
 
 from ..client import BridgeClient
@@ -15,6 +16,7 @@ from ..runtime import (
     detect_git_branch,
     detect_git_commit_sha,
     emit_output,
+    format_response_error,
     format_table,
 )
 
@@ -137,33 +139,88 @@ def _parse_scores_input(raw_scores: str | list[Any] | None) -> list[dict[str, An
     return scores
 
 
-def _parse_flows_input(raw_flows: str | list[Any] | None) -> list[dict[str, Any]]:
+def _mermaid_id(raw: Any, fallback: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", str(raw or "").strip())
+    return cleaned or fallback
+
+
+def _mermaid_label(raw: Any) -> str:
+    return str(raw or "").replace('"', "'").replace("\n", " ").strip()
+
+
+def _nodes_edges_to_mermaid(nodes: list[Any], edges: list[Any]) -> str:
+    lines = ["flowchart LR"]
+    ids: dict[str, str] = {}
+    for idx, node in enumerate(nodes):
+        if not isinstance(node, dict):
+            continue
+        raw_id = node.get("id") or f"n{idx + 1}"
+        node_id = _mermaid_id(raw_id, f"n{idx + 1}")
+        ids[str(raw_id)] = node_id
+        label = _mermaid_label(node.get("label") or raw_id)
+        lines.append(f'  {node_id}["{label}"]')
+    for edge in edges:
+        if not isinstance(edge, dict):
+            continue
+        src = edge.get("from") or edge.get("source")
+        dst = edge.get("to") or edge.get("target")
+        if not src or not dst:
+            continue
+        a = ids.get(str(src)) or _mermaid_id(src, "a")
+        b = ids.get(str(dst)) or _mermaid_id(dst, "b")
+        label = _mermaid_label(edge.get("label"))
+        lines.append(f"  {a} -->|{label}| {b}" if label else f"  {a} --> {b}")
+    return "\n".join(lines)
+
+
+def _flow_item_to_schema(item: dict[str, Any], default_title: str) -> dict[str, str] | None:
+    """One flow in the server's flowSchema shape: {title, mermaidSource}."""
+    title = str(item.get("title") or default_title).strip()[:200] or default_title
+    source = str(item.get("mermaidSource") or item.get("mermaid") or "").strip()
+    if not source:
+        nodes = item.get("nodes") if isinstance(item.get("nodes"), list) else []
+        edges = item.get("edges") if isinstance(item.get("edges"), list) else []
+        if not nodes:
+            return None
+        source = _nodes_edges_to_mermaid(nodes, edges)
+    return {"title": title, "mermaidSource": source}
+
+
+def _parse_flows_input(raw_flows: str | list[Any] | None, default_title: str = "Impact flow") -> list[dict[str, str]]:
+    """Parse --flow into the server's flowSchema: [{title, mermaidSource}].
+
+    Accepts a JSON array of {title, mermaidSource} (passed through) or {title, nodes, edges}
+    (drawn as Mermaid), or pipe-separated 'id:label[:kind]' steps drawn left to right in order.
+    """
     if not raw_flows:
         return []
-    if isinstance(raw_flows, list):
-        return [item for item in raw_flows if isinstance(item, dict)]
-    stripped = str(raw_flows).strip()
-    if stripped.startswith("["):
+    items: list[Any] | None = raw_flows if isinstance(raw_flows, list) else None
+    stripped = "" if items is not None else str(raw_flows).strip()
+    if items is None and stripped.startswith("["):
         try:
             parsed = json.loads(stripped)
             if isinstance(parsed, list):
-                return [item for item in parsed if isinstance(item, dict)]
+                items = parsed
         except Exception:
-            pass
+            items = None
+    if items is not None:
+        flows = [_flow_item_to_schema(item, default_title) for item in items if isinstance(item, dict)]
+        return [f for f in flows if f]
     nodes: list[dict[str, Any]] = []
     edges: list[dict[str, Any]] = []
     for idx, item in enumerate(stripped.split("|")):
         part = item.strip()
         if not part:
             continue
-        segments = [s.strip() for s in part.split(":")]
-        node_id = segments[0] if len(segments) >= 2 else f"n{idx + 1}"
+        segments = [seg.strip() for seg in part.split(":")]
+        node_id = segments[0] if len(segments) >= 2 else f"n{len(nodes) + 1}"
         label = segments[1] if len(segments) >= 2 else segments[0]
-        kind = segments[2] if len(segments) >= 3 else ("trigger" if idx == 0 else "impact")
-        nodes.append({"id": node_id, "label": label, "kind": kind})
-        if idx > 0:
-            edges.append({"from": nodes[idx - 1]["id"], "to": node_id})
-    return [{"optionIndex": 0, "nodes": nodes, "edges": edges}] if nodes else []
+        nodes.append({"id": node_id, "label": label})
+        if len(nodes) > 1:
+            edges.append({"from": nodes[-2]["id"], "to": node_id})
+    if not nodes:
+        return []
+    return [{"title": default_title, "mermaidSource": _nodes_edges_to_mermaid(nodes, edges)}]
 
 
 def _parse_caveats_input(raw_caveats: str | list[Any] | None) -> list[str]:
@@ -277,8 +334,12 @@ def handle_decide_list(
                 (d.get("title") or "")[:48],
             ]
         )
-    table = format_table(["ID", "STATUS", "URGENCY", "BLOCKED_TASK", "TOP_OPTION", "TITLE"], rows)
-    if more_exist or at_cap:
+    table = (
+        format_table(["ID", "STATUS", "URGENCY", "BLOCKED_TASK", "TOP_OPTION", "TITLE"], rows)
+        if resp.ok
+        else format_response_error(resp.data, resp.error)
+    )
+    if resp.ok and (more_exist or at_cap):
         # A full page used to look like "everything": older cards silently fell off the end.
         note = (
             f"Showing the newest {len(decisions)} decisions; older ones exist. "
@@ -412,7 +473,7 @@ def handle_decide_propose(
     criteria = _parse_criteria_input(getattr(args, "criteria", None))
     recipients = _parse_recipients_input(getattr(args, "to", None) or getattr(args, "recipients", None))
     scores = _parse_scores_input(getattr(args, "scores", None))
-    flows = _parse_flows_input(getattr(args, "flow", None) or getattr(args, "flows", None))
+    flows = _parse_flows_input(getattr(args, "flow", None) or getattr(args, "flows", None), default_title=f"Impact flow: {title}"[:200])
     raw_mode = "ADVISORY" if getattr(args, "advisory", False) else str(getattr(args, "mode", "blocking") or "blocking").strip().upper()
     mode = "ADVISORY" if raw_mode == "ADVISORY" else "BLOCKING"
 
@@ -467,6 +528,9 @@ def handle_decide_propose(
         body["proposerEmail"] = config.user_email
         body["userEmail"] = config.user_email
 
+    # Optional fields the CLI has no value for are left out, never sent as null.
+    body = {k: v for k, v in body.items() if v is not None}
+
     resp = client.request(
         "POST",
         "/api/v1/decide/escalate",
@@ -511,7 +575,7 @@ def handle_decide_propose(
         human = f"Error proposing decision: {resp.error}"
 
     emit_output(
-        {**resp.data, "idempotencyKey": idempotency_key},
+        {**resp.data, "idempotencyKey": idempotency_key, "apiUrl": config.api_url},
         human,
         force_json=force_json,
         stdout_stream=stdout_stream,
@@ -760,8 +824,17 @@ def handle_decide_check(
     task_id = getattr(args, "task", None) or branch_state.get("taskId")
 
     params: dict[str, Any] = {"status": "OPEN"}
+    scope: dict[str, Any] = {}
     if task_id:
         params["blockedTaskId"] = task_id
+        scope["taskId"] = task_id
+    elif config.project_name:
+        # No bound task: only this project's cards can block this folder, not every card in the org.
+        params["project"] = config.project_name
+        scope["project"] = config.project_name
+    elif config.repository:
+        params["repository"] = config.repository
+        scope["repository"] = config.repository
 
     resp = client.request("GET", "/api/v1/decide", params=params)
     if not resp.ok:
@@ -789,6 +862,7 @@ def handle_decide_check(
             "blocked": True,
             "error": "BLOCKED_ON_DECISION",
             "taskId": task_id,
+            "scope": scope,
             "blockingDecisions": open_blocking,
             "advisoryDecisions": open_advisory,
             "message": f"Task '{task_id or 'workspace'}' is blocked by open decision '{first.get('id')}' ({first.get('title')}).",
@@ -805,6 +879,7 @@ def handle_decide_check(
         "ok": True,
         "blocked": False,
         "taskId": task_id,
+        "scope": scope,
         "blockingDecisions": [],
         "advisoryDecisions": open_advisory,
     }
