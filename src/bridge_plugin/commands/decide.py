@@ -317,7 +317,8 @@ def handle_decide_show(
     resp = client.request("GET", "/api/v1/decide", params={"decisionId": decision_id})
     if not resp.ok:
         # Auth, scope, server and network failures are not "not found": say what failed, keep its
-        # exit code (3 for missing auth/config, 4 offline), and never suggest the card is gone.
+        # exit code (3 for missing auth/config, 1 for a network or server error; nothing is spooled
+        # here, so never 4), and never suggest the card is gone.
         emit_output(
             resp.data if isinstance(resp.data, dict) else {"ok": False},
             f"Error: could not read decision '{decision_id}': {resp.error or resp.status_code}.",

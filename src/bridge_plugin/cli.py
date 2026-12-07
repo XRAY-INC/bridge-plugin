@@ -398,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=100,
-        help="Max decisions (the server returns at most 100; a note says when more may exist).",
+        help="Max decisions, 1-100; larger values are clamped to 100, the server's page size. A note says when more exist.",
     )
     dec_list_p.add_argument("--json", action="store_true", default=False)
 
@@ -930,6 +930,7 @@ def run_cli(
         if (
             getattr(args, "identifier", None)
             and not getattr(args, "email", None)
+            and not getattr(args, "name", None)
             and str(args.identifier).strip().lower() in USER_SHOW_WORDS
             and str(args.identifier).strip().lower() not in (config.team_roster or {})
         ):

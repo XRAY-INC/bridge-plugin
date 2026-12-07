@@ -120,6 +120,28 @@ def is_reserved_user_word(value: str | None, roster: Mapping[str, Any] | None = 
     return bool(word) and word in RESERVED_USER_WORDS and word not in (roster or {})
 
 
+def reserved_identity_is_kept(
+    value: str | None,
+    email: str | None,
+    roster: Mapping[str, Any] | None = None,
+) -> bool:
+    """May `value` be used (or saved) as a teammate identity?
+
+    The one rule for both `brg user <word>` (save time) and every later command (resolve time):
+    - not a command word, or a roster alias of that name: yes
+    - a command word with an email whose mailbox is a different word (`brg user none
+      --email bob@acme.com`): yes, the email says who is meant
+    - a command word with no email, with only a display name, or with an email whose mailbox is
+      the word itself: no. Before PR #5, `brg user list` in a workspace with an `emailDomain`
+      saved `list` *and* the derived `list@acme.com`; that pair must not survive either.
+    """
+    if not is_reserved_user_word(value, roster):
+        return True
+    word = (value or "").strip().lower()
+    mailbox = (email or "").strip().lower().split("@", 1)[0]
+    return bool(mailbox) and mailbox != word
+
+
 def _warn_reserved_identity(word: str, source: str) -> None:
     global _warned_reserved_identity
     if _warned_reserved_identity:
@@ -1335,10 +1357,12 @@ def resolve_config(
         user_source = "credentials"
 
     # A command word saved as an identity (see RESERVED_USER_WORDS) is no identity at all, unless
-    # it carries an explicit email or the roster really has a teammate by that alias.
-    if is_reserved_user_word(raw_user_ident, combined_roster) and not raw_user_email:
+    # the roster really has a teammate by that alias or an email names someone else
+    # (reserved_identity_is_kept, the same rule `brg user` applies when saving).
+    if not reserved_identity_is_kept(raw_user_ident, raw_user_email, combined_roster):
         _warn_reserved_identity(str(raw_user_ident).strip().lower(), user_source)
         raw_user_ident = None
+        raw_user_email = None
         raw_user_name = None
         user_source = "none"
 

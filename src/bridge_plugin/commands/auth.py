@@ -16,6 +16,7 @@ from ..config import (
     USER_CLEAR_WORDS,
     USER_ROSTER_WORDS,
     is_reserved_user_word,
+    reserved_identity_is_kept,
     BridgeConfig,
     clear_user_credentials,
     decode_api_key_claims,
@@ -312,16 +313,20 @@ def _normalize_user_subcommand(args: Any, roster: Mapping[str, Any] | None = Non
     """Map subcommand-like words (`brg user list`, `clear`, `me`) to the real flags.
 
     A word stays an identity when the roster has a teammate by that alias (a shared mailbox called
-    "team"), or when --email / --name say who is meant (`brg user none --email bob@acme.com`).
+    "team"), or when --email names someone (`brg user none --email bob@acme.com`). This is the same
+    rule `resolve_config` applies on every later command (`reserved_identity_is_kept`), so nothing
+    is saved here that the next command would throw away. A command word with only --name, or with
+    an email whose mailbox is the word itself, is refused (`args.reserved_word_refused`).
     """
     ident = getattr(args, "identifier", None)
-    if not isinstance(ident, str):
-        return
-    if getattr(args, "email", None) or getattr(args, "name", None):
-        return
-    if not is_reserved_user_word(ident, roster):
+    if not isinstance(ident, str) or not is_reserved_user_word(ident, roster):
         return
     word = ident.strip().lower()
+    email = getattr(args, "email", None)
+    if email or getattr(args, "name", None):
+        if not reserved_identity_is_kept(ident, email, roster):
+            args.reserved_word_refused = word
+        return
     args.identifier = None
     if word in USER_ROSTER_WORDS:
         args.roster = True
@@ -341,8 +346,20 @@ def handle_user(
     """View, set, list workspace roster aliases, or clear active teammate identity for shared-login setups."""
     ident = getattr(args, "identifier", None)
     if isinstance(ident, str) and ident.strip().lower() in RESERVED_USER_WORDS:
-        # Only a command word needs the roster, to tell a teammate called "team" from the word.
-        _normalize_user_subcommand(args, _fetch_server_roster_if_needed(config, client))
+        # The roster tells a teammate called "team" from the word. Only the roster already on this
+        # machine (cached, project file, credentials) is consulted, never the network: `brg user
+        # clear` must not wait on a timeout offline, and `resolve_config` reads the same roster.
+        _normalize_user_subcommand(args, config.team_roster)
+    refused = getattr(args, "reserved_word_refused", None)
+    if refused:
+        emit_output(
+            {"ok": False, "error": "RESERVED_USER_WORD", "word": refused},
+            f"Error: '{refused}' is a brg command word, so it can't be a teammate alias on its own. "
+            "Pass --email with the teammate's own address, or add a roster alias by that name.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_ERROR
     if getattr(args, "roster", False):
         roster_map = _fetch_server_roster_if_needed(config, client)
         roster_list: list[dict[str, Any]] = []

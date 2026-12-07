@@ -105,6 +105,16 @@ def test_command_word_with_an_explicit_email_is_kept(tmp_path: Path) -> None:
     assert cfg.user_email == "bob@northstar.com"
 
 
+def test_command_word_with_a_derived_email_is_not_kept(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """Before PR #5, `brg user list` in a workspace with an emailDomain saved "list" AND the
+    derived list@northstar.com. The email is not "someone else", so the pair is ignored too."""
+    env = _bind(tmp_path, emailDomain="northstar.com")
+    _write_creds(tmp_path, userAlias="list", userEmail="list@northstar.com", userName="List")
+    cfg = resolve_config(cwd=tmp_path, env=env)
+    assert (cfg.user_alias, cfg.user_email, cfg.user_source) == (None, None, "none")
+    assert "ignoring teammate identity 'list'" in capsys.readouterr().err
+
+
 # --- `brg user <word>` ----------------------------------------------------------------------------
 
 
@@ -120,6 +130,53 @@ def test_user_word_with_email_sets_that_identity(tmp_path: Path) -> None:
     )
     assert code == 0
     assert _saved(tmp_path).get("userEmail") == "bob@northstar.com"
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["user", "team", "--name", "Team Inbox"],
+        ["user", "list", "--email", "list@northstar.com"],
+        ["whoami", "me", "--name", "Me"],
+    ],
+)
+def test_user_refuses_a_command_word_that_the_next_command_would_ignore(tmp_path: Path, argv: list[str]) -> None:
+    """Save time and resolve time share one rule: nothing is saved that the next command drops."""
+    env = _bind(tmp_path)
+    out = NonTTYBuffer()
+    code = run_cli([*argv, "--json"], cwd=tmp_path, env=env, stdout_stream=out, transport=_ok)
+    assert code == 1
+    assert json.loads(out.getvalue())["error"] == "RESERVED_USER_WORD"
+    assert not any(_saved(tmp_path).values())
+
+
+@pytest.mark.parametrize("word", ["clear", "logout", "me", "show"])
+def test_user_command_words_never_wait_on_the_network(tmp_path: Path, word: str) -> None:
+    """`brg user clear` offline used to wait out a 10 s roster fetch before clearing."""
+    env = _bind(tmp_path)
+    seen: list[str] = []
+
+    def offline(req: Any, _timeout: float) -> tuple[int, bytes]:
+        seen.append(req.full_url)
+        raise OSError("network unreachable")
+
+    code = run_cli(["user", word, "--json"], cwd=tmp_path, env=env, stdout_stream=NonTTYBuffer(), transport=offline)
+    assert code == 0
+    assert seen == []
+
+
+def test_user_list_fetches_the_roster_once(tmp_path: Path) -> None:
+    env = _bind(tmp_path)
+    seen: list[str] = []
+
+    def transport(req: Any, _timeout: float) -> tuple[int, bytes]:
+        seen.append(req.full_url)
+        return 200, json.dumps({"ok": True, "teamRoster": [{"alias": "kate", "email": "kate@northstar.com"}]}).encode()
+
+    out = NonTTYBuffer()
+    assert run_cli(["user", "list", "--json"], cwd=tmp_path, env=env, stdout_stream=out, transport=transport) == 0
+    assert sum("/api/v1/fleet/context" in u for u in seen) == 1
+    assert json.loads(out.getvalue())["count"] == 1
 
 
 def test_user_team_selects_a_roster_teammate_called_team(tmp_path: Path) -> None:
@@ -273,24 +330,100 @@ def _mcp(tmp_path: Path, transport: Any) -> tuple[Any, BridgeClient]:
     return cfg, BridgeClient(cfg, agent_id="claude-code", transport=transport, env=env)
 
 
-def test_mcp_decide_list_defaults_to_the_server_max(tmp_path: Path) -> None:
+def test_mcp_decide_list_defaults_to_25_and_says_when_more_exist(tmp_path: Path) -> None:
+    """Each card carries options, criteria, scores, votes and comments: 100 is too big a default
+    tool result for an agent. 25 by default, asking for 26 so "more exist" is a fact."""
     seen: list[str] = []
-    cfg, client = _mcp(tmp_path, _list_transport(2, seen))
-    handle_jsonrpc_message(
+    cfg, client = _mcp(tmp_path, _list_transport(26, seen))
+    res = handle_jsonrpc_message(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bridge_decide", "arguments": {"action": "list"}}},
         config=cfg,
         client=client,
     )
-    assert any("limit=100" in url for url in seen)
+    assert any("limit=26" in url for url in seen)
+    payload = json.loads(res["result"]["content"][0]["text"])
+    assert len(payload["decisions"]) == 25
+    assert payload["truncatedCertain"] is True
 
 
-def test_open_decisions_for_the_context_gate_ask_for_the_max_and_flag_a_full_page(tmp_path: Path) -> None:
+def test_mcp_decide_list_takes_limit_and_status_and_rejects_zero(tmp_path: Path) -> None:
     seen: list[str] = []
-    cfg, client = _mcp(tmp_path, _list_transport(100, seen))
+    cfg, client = _mcp(tmp_path, _list_transport(3, seen))
+    handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "bridge_decide", "arguments": {"action": "list", "limit": 3, "status": "open"}},
+        },
+        config=cfg,
+        client=client,
+    )
+    assert "limit=4" in seen[-1] and "status=OPEN" in seen[-1]
+
+    res = handle_jsonrpc_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "bridge_decide", "arguments": {"action": "list", "limit": 0}},
+        },
+        config=cfg,
+        client=client,
+    )
+    assert json.loads(res["result"]["content"][0]["text"])["error"] == "INVALID_LIMIT"
+
+    tools = handle_jsonrpc_message({"jsonrpc": "2.0", "id": 3, "method": "tools/list"}, config=cfg, client=client)
+    decide = next(t for t in tools["result"]["tools"] if t["name"] == "bridge_decide")
+    assert decide["inputSchema"]["properties"]["limit"] == {"type": "integer", "minimum": 1, "maximum": 100}
+    assert decide["inputSchema"]["properties"]["status"] == {"type": "string"}
+
+
+def _open_cards(n_other: int, mine: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    other = [
+        {"id": f"other_{i}", "status": "OPEN", "repositoryFullName": "northstar/api", "rankings": []}
+        for i in range(n_other)
+    ]
+    return mine + other
+
+
+def test_open_decisions_flag_a_full_org_page_even_when_few_are_this_repos(tmp_path: Path) -> None:
+    """The server pages before it filters by repository. 100 open cards in the org, 2 of them for
+    this repo: the old length check on the filtered list said "complete". The flag must come from
+    the unfiltered page, and the repository rule must be the server's own."""
+    seen: list[str] = []
+    mine = [
+        {"id": "own_project", "status": "OPEN", "repositoryFullName": "northstar/web-app", "rankings": []},
+        # Matched through the blocked task's project: the server returns it top-level too.
+        {"id": "via_task", "status": "OPEN", "project": {"repositoryFullName": "NorthStar/Web-App"}, "rankings": []},
+    ]
+
+    def transport(req: Any, _timeout: float) -> tuple[int, bytes]:
+        seen.append(req.full_url)
+        cards = _open_cards(98, mine)
+        return 200, json.dumps({"ok": True, "count": len(cards), "decisions": cards}).encode("utf-8")
+
+    cfg, client = _mcp(tmp_path, transport)
     resp = _fetch_open_decisions(cfg, client)
-    assert "limit=100" in seen[0]
-    assert "status=OPEN" in seen[0]
+    assert "repository=" not in seen[0]
+    assert "limit=100" in seen[0] and "status=OPEN" in seen[0]
+    assert [d["id"] for d in resp.data["decisions"]] == ["own_project", "via_task"]
+    assert resp.data["count"] == 2
     assert resp.data["truncated"] is True
+    assert "for this repository" in resp.data["note"]
+
+
+def test_open_decisions_not_flagged_when_the_org_page_is_not_full(tmp_path: Path) -> None:
+    mine = [{"id": "own", "status": "OPEN", "repositoryFullName": "northstar/web-app", "rankings": []}]
+
+    def transport(req: Any, _timeout: float) -> tuple[int, bytes]:
+        cards = _open_cards(40, mine)
+        return 200, json.dumps({"ok": True, "decisions": cards}).encode("utf-8")
+
+    cfg, client = _mcp(tmp_path, transport)
+    resp = _fetch_open_decisions(cfg, client)
+    assert [d["id"] for d in resp.data["decisions"]] == ["own"]
+    assert "truncated" not in resp.data
 
 
 def test_mcp_user_switch_can_resolve_a_teammate_from_the_server_roster(tmp_path: Path) -> None:
