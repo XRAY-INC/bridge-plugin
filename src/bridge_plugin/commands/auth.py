@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+import re
 import os
 import shutil
 import stat
@@ -1011,6 +1013,101 @@ def _install_skill_bundle(skills_root: Path, files_written: list[str]) -> None:
 
 
 CLAUDE_POST_GUARD_MATCHER = "WebFetch|WebSearch|mcp__.*|Bash|Read"
+GUARD_HOOK_TIMEOUT_SECONDS = 30
+
+
+_RE_SETUP_GUARD_COMMAND = re.compile(r"^\s*(?:\S*/)?(?:brg|bridge) guard(?: --post)?\s*$")
+CLAUDE_PLUGIN_KEY = "bridge@bridge-plugin"
+
+
+def _is_bridge_guard_command(command: Any) -> bool:
+    """Exactly the commands `brg setup` writes (`[/abs/path/]brg guard [--post]`), nothing a user wrapped."""
+    return bool(_RE_SETUP_GUARD_COMMAND.match(str(command or "")))
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    tmp = path.with_name(f".{path.name}.bridge-tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def claude_bridge_plugin_enabled(settings_path: Path) -> bool:
+    """True when the Bridge marketplace plugin is enabled in Claude Code's user settings.
+
+    The plugin registers its own guard hooks, skills and MCP server, so `brg setup` must not
+    write a second copy into ~/.claude (audit CLI-11).
+    """
+    if not settings_path.is_file():
+        return False
+    try:
+        data = json.loads(settings_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    enabled = data.get("enabledPlugins") if isinstance(data, dict) else None
+    if not isinstance(enabled, dict):
+        return False
+    return enabled.get(CLAUDE_PLUGIN_KEY) is True
+
+
+def _remove_claude_setup_copies(home_dir: Path, files_written: list[str]) -> list[str]:
+    """Remove the guard hooks and skill copies that earlier `brg setup` runs wrote into ~/.claude.
+
+    Only Bridge's own entries go: hook commands that run `brg guard` / `bridge guard`, and the
+    skill folders named in SKILL_BUNDLE_NAMES. Every other hook and skill is left alone.
+    """
+    removed: list[str] = []
+    settings_path = home_dir / ".claude" / "settings.json"
+    if settings_path.is_file():
+        try:
+            data = json.loads(settings_path.read_text(encoding="utf-8"))
+        except Exception:
+            data = None
+        hooks_section = data.get("hooks") if isinstance(data, dict) else None
+        if isinstance(hooks_section, dict):
+            changed = False
+            for event in ("PreToolUse", "PostToolUse"):
+                groups = hooks_section.get(event)
+                if not isinstance(groups, list):
+                    continue
+                kept_groups = []
+                for grp in groups:
+                    inner = grp.get("hooks") if isinstance(grp, dict) else None
+                    if not isinstance(inner, list):
+                        kept_groups.append(grp)
+                        continue
+                    kept_inner = [hk for hk in inner if not (isinstance(hk, dict) and _is_bridge_guard_command(hk.get("command")))]
+                    if len(kept_inner) != len(inner):
+                        changed = True
+                        removed.append(f"{settings_path}#{event}")
+                    if kept_inner:
+                        kept_groups.append({**grp, "hooks": kept_inner})
+                if kept_groups:
+                    hooks_section[event] = kept_groups
+                else:
+                    hooks_section.pop(event, None)
+            if changed:
+                if not hooks_section:
+                    data.pop("hooks", None)
+                _write_json_atomic(settings_path, data)
+                files_written.append(str(settings_path))
+    # Skill copies are moved, not deleted, so hand edits survive (~/.config/bridge/removed-skills/<stamp>/).
+    skills_root = home_dir / ".claude" / "skills"
+    backup_root = home_dir / ".config" / "bridge" / "removed-skills" / time.strftime("%Y%m%dT%H%M%S")
+    for skill_name in SKILL_BUNDLE_NAMES:
+        skill_dir = skills_root / skill_name
+        skill_md = skill_dir / "SKILL.md"
+        if skill_dir.is_symlink() or not skill_md.is_file():
+            continue
+        try:
+            head = skill_md.read_text(encoding="utf-8")[:400]
+        except OSError:
+            continue
+        if f"name: {skill_name}" not in head:
+            continue
+        backup_root.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(skill_dir), str(backup_root / skill_name))
+        removed.append(str(skill_dir))
+    return removed
 ANTIGRAVITY_POST_GUARD_MATCHER = (
     "search_web|browser_.*|mcp_.*|call_mcp_tool|read_resource|run_command|read_file"
 )
@@ -1024,6 +1121,7 @@ def _ensure_pretooluse_guard_hook(
     default_matcher: str = "Edit|Write|MultiEdit|Bash",
     antigravity_format: bool = False,
     statusbar_cmd: str | None = None,
+    include_guard: bool = True,
 ) -> None:
     existing: dict[str, Any] = {}
     if hooks_file.is_file():
@@ -1106,8 +1204,8 @@ def _ensure_pretooluse_guard_hook(
     if not isinstance(pre_list, list):
         pre_list = []
 
-    has_brg_guard = False
-    for group in pre_list:
+    has_brg_guard = not include_guard
+    for group in (pre_list if include_guard else []):
         if not isinstance(group, dict):
             continue
         inner_hooks = group.get("hooks")
@@ -1119,16 +1217,18 @@ def _ensure_pretooluse_guard_hook(
             cmd_str = str(hk.get("command") or "")
             if ("brg guard" in cmd_str or "bridge guard" in cmd_str) and "--post" not in cmd_str:
                 hk["command"] = guard_cmd
+                hk.setdefault("timeout", GUARD_HOOK_TIMEOUT_SECONDS)
                 has_brg_guard = True
 
     if not has_brg_guard:
         pre_list.append(
             {
                 "matcher": default_matcher,
-                "hooks": [{"type": "command", "command": guard_cmd}],
+                "hooks": [{"type": "command", "command": guard_cmd, "timeout": GUARD_HOOK_TIMEOUT_SECONDS}],
             }
         )
-    hooks_section["PreToolUse"] = pre_list
+    if include_guard or pre_list:
+        hooks_section["PreToolUse"] = pre_list
 
     if statusbar_cmd:
         ups_list = hooks_section.get("UserPromptSubmit")
@@ -1243,13 +1343,14 @@ def _ensure_posttooluse_guard_hook(
             cmd_str = str(hk.get("command") or "")
             if ("brg guard" in cmd_str or "bridge guard" in cmd_str) and "--post" in cmd_str:
                 hk["command"] = post_guard_cmd
+                hk.setdefault("timeout", GUARD_HOOK_TIMEOUT_SECONDS)
                 has_post_guard = True
 
     if not has_post_guard:
         post_list.append(
             {
                 "matcher": default_matcher,
-                "hooks": [{"type": "command", "command": post_guard_cmd}],
+                "hooks": [{"type": "command", "command": post_guard_cmd, "timeout": GUARD_HOOK_TIMEOUT_SECONDS}],
             }
         )
     hooks_section["PostToolUse"] = post_list
@@ -1266,8 +1367,10 @@ def _setup_global_machine(
     target_filter: str = "all",
     api_key: str | None = None,
     api_url: str | None = None,
-) -> None:
+    report: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Configure global Claude Code, Antigravity, Cursor, and Codex harnesses on the machine."""
+    report = report if report is not None else {}
     brg_bin = home_dir / ".local" / "bin" / "brg"
     guard_cmd = f"{brg_bin} guard" if brg_bin.exists() else "brg guard"
     post_guard_cmd = f"{guard_cmd} --post"
@@ -1330,20 +1433,35 @@ def _setup_global_machine(
                 files_written.append(str(agy_mcp_path))
 
     if target_filter in ("all", "machine", "claude"):
-        _install_skill_bundle(home_dir / ".claude" / "skills", files_written)
-        _ensure_pretooluse_guard_hook(
-            home_dir / ".claude" / "settings.json",
-            guard_cmd,
-            files_written,
-            default_matcher="Edit|Write|MultiEdit|Bash",
-            statusbar_cmd=statusbar_cmd,
-        )
-        _ensure_posttooluse_guard_hook(
-            home_dir / ".claude" / "settings.json",
-            post_guard_cmd,
-            files_written,
-            default_matcher=CLAUDE_POST_GUARD_MATCHER,
-        )
+        claude_settings = home_dir / ".claude" / "settings.json"
+        if claude_bridge_plugin_enabled(claude_settings):
+            # The Bridge plugin already registers the guard hooks and skills (CLI-11): drop
+            # the copies earlier setup runs wrote, and keep only the status-bar hook it lacks.
+            report["claudePlugin"] = "enabled"
+            report["removedDuplicates"] = _remove_claude_setup_copies(home_dir, files_written)
+            _ensure_pretooluse_guard_hook(
+                claude_settings,
+                guard_cmd,
+                files_written,
+                statusbar_cmd=statusbar_cmd,
+                include_guard=False,
+            )
+        else:
+            report["claudePlugin"] = "not_enabled"
+            _install_skill_bundle(home_dir / ".claude" / "skills", files_written)
+            _ensure_pretooluse_guard_hook(
+                claude_settings,
+                guard_cmd,
+                files_written,
+                default_matcher="Edit|Write|MultiEdit|Bash",
+                statusbar_cmd=statusbar_cmd,
+            )
+            _ensure_posttooluse_guard_hook(
+                claude_settings,
+                post_guard_cmd,
+                files_written,
+                default_matcher=CLAUDE_POST_GUARD_MATCHER,
+            )
 
     if target_filter in ("all", "machine", "cursor"):
         _install_skill_bundle(home_dir / ".cursor" / "skills", files_written)
@@ -1371,6 +1489,7 @@ def _setup_global_machine(
                 files_written,
                 default_matcher="Bash|Edit|Write",
             )
+    return report
 
 
 def handle_setup(
@@ -1389,6 +1508,7 @@ def handle_setup(
     home_dir = Path(home_override) if home_override else Path.home()
 
     files_written: list[str] = []
+    setup_report: dict[str, Any] = {}
 
     mcp_entry = {
         "command": "bridge-mcp",
@@ -1402,6 +1522,7 @@ def handle_setup(
             target_filter="all",
             api_key=config.api_key,
             api_url=config.api_url,
+            report=setup_report,
         )
     elif target == "claude":
         if global_scope:
@@ -1411,19 +1532,26 @@ def handle_setup(
                 target_filter="claude",
                 api_key=config.api_key,
                 api_url=config.api_url,
+                report=setup_report,
             )
-        mcp_path = root / ".mcp.json"
-        existing = {}
-        if mcp_path.is_file():
-            try:
-                existing = json.loads(mcp_path.read_text(encoding="utf-8"))
-            except Exception:
-                existing = {}
-        existing.setdefault("mcpServers", {})["bridge"] = mcp_entry
-        mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-        files_written.append(str(mcp_path))
+        if claude_bridge_plugin_enabled(home_dir / ".claude" / "settings.json"):
+            # The plugin already provides the MCP server and skills; a project copy would load
+            # them twice. Existing project files are left alone (they may be committed for teammates).
+            setup_report["claudePlugin"] = "enabled"
+            setup_report["skippedProjectFiles"] = [str(root / ".mcp.json"), str(root / ".claude" / "skills")]
+        else:
+            mcp_path = root / ".mcp.json"
+            existing = {}
+            if mcp_path.is_file():
+                try:
+                    existing = json.loads(mcp_path.read_text(encoding="utf-8"))
+                except Exception:
+                    existing = {}
+            existing.setdefault("mcpServers", {})["bridge"] = mcp_entry
+            mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            files_written.append(str(mcp_path))
 
-        _install_skill_bundle(root / ".claude" / "skills", files_written)
+            _install_skill_bundle(root / ".claude" / "skills", files_written)
 
     elif target == "cursor":
         if global_scope:
@@ -1433,6 +1561,7 @@ def handle_setup(
                 target_filter="cursor",
                 api_key=config.api_key,
                 api_url=config.api_url,
+                report=setup_report,
             )
         cursor_mcp = root / ".cursor" / "mcp.json"
         cursor_mcp.parent.mkdir(parents=True, exist_ok=True)
@@ -1455,6 +1584,7 @@ def handle_setup(
                 target_filter="antigravity",
                 api_key=config.api_key,
                 api_url=config.api_url,
+                report=setup_report,
             )
         _install_skill_bundle(root / ".agent" / "skills", files_written)
 
@@ -1478,6 +1608,7 @@ def handle_setup(
                 target_filter="codex",
                 api_key=config.api_key,
                 api_url=config.api_url,
+                report=setup_report,
             )
         _install_skill_bundle(root / ".agents" / "skills", files_written)
 
@@ -1541,9 +1672,19 @@ def handle_setup(
         "target": target,
         "globalScope": global_scope,
         "filesWritten": files_written,
+        **setup_report,
     }
+    plugin_note = (
+        [
+            "  Claude Code: the Bridge plugin is enabled, so its hooks and skills come from the plugin;"
+            f" removed {len(setup_report.get('removedDuplicates') or [])} copies an earlier setup wrote."
+        ]
+        if setup_report.get("claudePlugin") == "enabled"
+        else []
+    )
     human_lines = [
         f"Configured Bridge integration for '{target}' (global={global_scope}):",
+        *plugin_note,
         f"  Files configured ({len(files_written)}):",
         *[f"    - {fp}" for fp in files_written[:15]],
         *(

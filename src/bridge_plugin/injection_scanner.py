@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import re
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -112,6 +113,42 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
 )
 _RE_WHITESPACE = re.compile(r"\s+")
+
+# Documentation context (audit CLI-24): the guard's own docs and READMEs name the tags it
+# scans for next to words like `.env` as separate inline-code mentions. A directive and exfil
+# lure sitting in *separate* short single-line inline code spans (`...` or <code>...</code>)
+# stay WARN (`documentation_mention`); multi-line code fences, <pre> blocks, raw .md/.txt prose,
+# or a single span containing both still escalate to CRITICAL.
+_RE_CODE_SPANS = re.compile(
+    r"(?<!`)`[^`\n]{1,120}`(?!`)|<code\b[^>]*>(?:(?!</code\b)[^\n]){1,120}</code\s*>",
+    re.IGNORECASE,
+)
+DOCUMENTATION_SUFFIXES: tuple[str, ...] = (".md", ".mdx", ".markdown", ".rst", ".adoc", ".txt")
+
+
+def _code_span_ranges(text: str) -> list[tuple[int, int]]:
+    if "`" not in text and "<code" not in text.lower():
+        return []
+    return [(m.start(), m.end()) for m in _RE_CODE_SPANS.finditer(text)]
+
+
+_UNTRUSTED_DOC_DIRS = frozenset({"node_modules", ".venv", "venv", "site-packages", "vendor", "dist", "build", "downloads"})
+
+
+def is_documentation_path(target_path: str | None, workspace_root: str | None = None) -> bool:
+    """A documentation file inside the bound workspace (never dependencies or downloads)."""
+    if not target_path or not workspace_root:
+        return False
+    if not str(target_path).lower().endswith(DOCUMENTATION_SUFFIXES):
+        return False
+    try:
+        root = Path(workspace_root).resolve()
+        target = Path(target_path)
+        target = (target if target.is_absolute() else root / target).resolve()
+        rel = target.relative_to(root)
+    except (OSError, ValueError):
+        return False
+    return not any(part.lower() in _UNTRUSTED_DOC_DIRS for part in rel.parts)
 
 
 @dataclass
@@ -308,6 +345,7 @@ def scan_tool_output(
     max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
     allow_paths: Sequence[str] = (),
     allow_patterns: Sequence[str] = (),
+    workspace_root: str | None = None,
 ) -> ScanResult:
     """Deterministically scan an untrusted tool output for prompt-injection and exfiltration patterns."""
     del tool_name  # Reserved for future tool-specific tuning without altering signature
@@ -349,6 +387,17 @@ def scan_tool_output(
 
     matches: list[RuleMatch] = []
     has_ip_reminder = False
+    in_docs = is_documentation_path(target_path, workspace_root)
+    code_ranges = _code_span_ranges(work_text)
+
+    def _span_of(start: int, end: int) -> tuple[int, int] | None:
+        for span in code_ranges:
+            if span[0] <= start and end <= span[1]:
+                return span
+        return None
+
+    def _in_code(item: RuleMatch) -> bool:
+        return _span_of(item.start, item.end) is not None
 
     # Tier 1: Structural tag directives
     if "<" in work_text:
@@ -433,10 +482,20 @@ def scan_tool_output(
     if matches:
         prior_matches = list(matches)
         for pm in prior_matches:
+            pm_span = _span_of(pm.start, pm.end)
             win_start = max(0, pm.start - EXFIL_COOCCURRENCE_WINDOW)
             win_end = min(len(work_text), pm.end + EXFIL_COOCCURRENCE_WINDOW)
             window_slice = work_text[win_start:win_end]
-            exfil_hit = _RE_EXFIL_LURE.search(window_slice)
+            exfil_hit = None
+            for hit in _RE_EXFIL_LURE.finditer(window_slice):
+                # A directive quoted in its own inline code span next to a lure quoted in a
+                # separate inline code span is documentation. Same-span, multi-line fences, <pre>,
+                # or plain-text lures still escalate to CRITICAL.
+                hit_span = _span_of(win_start + hit.start(), win_start + hit.end())
+                if pm_span is not None and hit_span is not None and pm_span != hit_span:
+                    continue
+                exfil_hit = hit
+                break
             if exfil_hit:
                 abs_start = win_start + exfil_hit.start()
                 abs_end = win_start + exfil_hit.end()
@@ -474,6 +533,9 @@ def scan_tool_output(
     elif has_ip_reminder and rule_set.issubset({"INJ_XML_DIRECTIVE", "INJ_CONCEALMENT"}):
         severity = "WARN"
         classification = "likely_provider_artifact"
+    elif in_docs or all(_in_code(m) for m in matches):
+        severity = "WARN"
+        classification = "documentation_mention"
     else:
         severity = "WARN"
         classification = "prompt_injection_risk"

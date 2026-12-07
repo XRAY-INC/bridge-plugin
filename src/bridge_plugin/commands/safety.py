@@ -453,12 +453,80 @@ def _read_snapshots_json(path: Path) -> list[dict[str, Any]]:
         return []
 
 
-def _write_snapshots_json(path: Path, snapshots: Sequence[dict[str, Any]]) -> None:
+def _write_snapshots_json(
+    path: Path,
+    snapshots: Sequence[dict[str, Any]],
+    workspace_root: Path | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps({"snapshots": list(snapshots)}, indent=2) + "\n",
-        encoding="utf-8",
-    )
+    body: dict[str, Any] = {"snapshots": list(snapshots)}
+    if workspace_root is not None:
+        # Non-git caches live under ~/.cache/bridge/snapshots/<hash>; record whose folder
+        # this is so `savepoint prune --scan` can reclaim it once the folder is gone (CLI-39).
+        body["workspaceRoot"] = str(workspace_root.resolve())
+    path.write_text(json.dumps(body, indent=2) + "\n", encoding="utf-8")
+
+
+def _cache_owner(config: BridgeConfig) -> Path | None:
+    return config.workspace_root if config.git_dir is None else None
+
+
+def _owner_is_gone(owner: Path, scan_root: Path) -> bool:
+    """True only for a recorded folder under scan_root that is really gone.
+
+    Folders outside the scan root, on a volume that isn't mounted (/Volumes/<name>, /media,
+    /mnt), or that can't be checked are kept: a moved folder or an unplugged drive must not
+    lose its savepoints.
+    """
+    try:
+        owner.relative_to(scan_root)
+    except ValueError:
+        return False
+    parts = owner.parts
+    for mount_prefix in (("/", "Volumes"), ("/", "media"), ("/", "mnt")):
+        if parts[:2] == mount_prefix and len(parts) > 2:
+            mount = Path(*parts[:3])
+            try:
+                if not mount.exists():
+                    return False
+            except OSError:
+                return False
+    try:
+        return not owner.exists()
+    except OSError:
+        return False
+
+
+def prune_orphan_snapshot_caches(config: BridgeConfig, scan_root: Path) -> dict[str, Any]:
+    """Delete non-git snapshot caches whose recorded folder under scan_root no longer exists.
+
+    Caches written before 0.9.1 carry no folder path; they are counted, never deleted.
+    """
+    scan_root = scan_root.resolve()
+    root = config.cache_dir / "snapshots"
+    deleted: list[str] = []
+    unattributed = 0
+    reclaimed = 0
+    if root.is_dir():
+        for cache in sorted(root.iterdir()):
+            if not cache.is_dir() or cache.is_symlink():
+                continue
+            try:
+                data = json.loads((cache / "snapshots.json").read_text(encoding="utf-8"))
+            except Exception:
+                data = None
+            owner = data.get("workspaceRoot") if isinstance(data, dict) else None
+            if not isinstance(owner, str) or not owner:
+                unattributed += 1
+                continue
+            if not _owner_is_gone(Path(owner), scan_root):
+                continue
+            size = _dir_size_bytes(cache)
+            shutil.rmtree(cache, ignore_errors=True)
+            if not cache.exists():
+                deleted.append(owner)
+                reclaimed += size
+    return {"deletedOrphanCaches": len(deleted), "orphanFolders": deleted, "unattributedCaches": unattributed, "reclaimedBytes": reclaimed}
 
 
 def _write_git_untracked_tree(
@@ -842,7 +910,7 @@ def _migrate_legacy_snapshots_if_needed(
         migrated.append(snap)
 
     if migrated or config.snapshots_path.is_file():
-        _write_snapshots_json(config.snapshots_path, migrated)
+        _write_snapshots_json(config.snapshots_path, migrated, _cache_owner(config))
 
     leg_json.unlink(missing_ok=True)
     if leg_dir.is_dir():
@@ -906,7 +974,7 @@ def prune_snapshots(
             effective_retained = _filter_retained_snapshots(raw_snaps, max_keep=max_keep)
             deleted_snapshots = max(0, len(raw_snaps) - len(effective_retained))
             if config.snapshots_path.is_file() or effective_retained:
-                _write_snapshots_json(config.snapshots_path, effective_retained)
+                _write_snapshots_json(config.snapshots_path, effective_retained, _cache_owner(config))
         else:
             effective_retained = list(retained)
 
@@ -999,7 +1067,7 @@ def prune_snapshots(
         if len(kept_dir_snaps) < len(effective_retained) and config.git_dir is None:
             deleted_snapshots += len(effective_retained) - len(kept_dir_snaps)
             effective_retained = kept_dir_snaps
-            _write_snapshots_json(config.snapshots_path, effective_retained)
+            _write_snapshots_json(config.snapshots_path, effective_retained, _cache_owner(config))
 
         referenced_shas: set[str] = set()
         for s in effective_retained:
@@ -1069,7 +1137,7 @@ def save_snapshots(
 ) -> Path:
     """Persist savepoints list (retaining up to 25 recent & pruning evicted Git refs/blobs)."""
     trimmed = _filter_retained_snapshots(snapshots, max_keep=_get_max_snapshots(config))
-    _write_snapshots_json(config.snapshots_path, trimmed)
+    _write_snapshots_json(config.snapshots_path, trimmed, _cache_owner(config))
     prune_snapshots(config, retained=trimmed, allow_gc=allow_gc)
     return config.snapshots_path
 
@@ -1819,8 +1887,18 @@ def handle_savepoint(
                     or st["reclaimedBytes"]
                 ):
                     results.append(st)
+            orphans = prune_orphan_snapshot_caches(config, scan_root)
+            totals["reclaimedBytes"] += orphans["reclaimedBytes"]
+            totals["deletedOrphanCaches"] = orphans["deletedOrphanCaches"]
+            totals["unattributedCaches"] = orphans["unattributedCaches"]
             totals["reclaimedHuman"] = _format_bytes_human(totals["reclaimedBytes"])
-            payload = {"ok": True, "scanRoot": str(scan_root.resolve()), **totals, "details": results}
+            payload = {
+                "ok": True,
+                "scanRoot": str(scan_root.resolve()),
+                **totals,
+                "orphanFolders": orphans["orphanFolders"],
+                "details": results,
+            }
             emit_output(
                 payload,
                 [
@@ -1829,7 +1907,8 @@ def handle_savepoint(
                         f"  Reclaimed {totals['reclaimedHuman']} · "
                         f"{totals['deletedLegacyDirs']} legacy dir(s) · "
                         f"{totals['deletedGitRefs']} Git ref(s) · "
-                        f"{totals['deletedBlobs']} cache blob(s)"
+                        f"{totals['deletedBlobs']} cache blob(s) · "
+                        f"{totals['deletedOrphanCaches']} cache(s) of deleted folders"
                     ),
                 ],
                 force_json=force_json,
@@ -3062,6 +3141,11 @@ def _maybe_escalate_afk_blocking_decision(
         return None
     if client is None or not config.is_work_context or not config.is_authenticated:
         return None
+    # One card per payload (audit CLI-24): the same output read again within the window
+    # reuses the card already filed instead of filing another BLOCKING decision.
+    already = _recent_escalation(config, result.sha256)
+    if already and _decision_still_open(client, already):
+        return already
     try:
         runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
         branch = detect_git_branch(cwd=config.workspace_root, env=config.env) or "main"
@@ -3117,10 +3201,81 @@ def _maybe_escalate_afk_blocking_decision(
             decision_obj = data.get("decision") if isinstance(data.get("decision"), dict) else {}
             decision_id = decision_obj.get("id") or data.get("decisionId") or data.get("id")
             if decision_id:
+                try:
+                    _record_escalation(config, result.sha256, str(decision_id))
+                except Exception as exc:  # never lose the card id over the ledger
+                    emit_stderr(f"PostGuard could not record the escalation: {exc}")
                 return str(decision_id)
     except Exception as exc:
         emit_stderr(f"PostGuard blocking decision escalation skipped: {exc}")
     return None
+
+
+POST_GUARD_ESCALATION_DEDUPE_SECONDS = 24 * 60 * 60
+
+
+def _escalation_ledger_path(config: BridgeConfig) -> Path:
+    return config.bridge_dir / "guard-escalations.json"
+
+
+def _load_escalation_ledger(config: BridgeConfig) -> dict[str, Any]:
+    path = _escalation_ledger_path(config)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _ledger_key(config: BridgeConfig, sha256: str) -> str:
+    return f"{config.organization_id or '-'}:{sha256}"
+
+
+def _entry_age(entry: Any) -> float | None:
+    if not isinstance(entry, dict):
+        return None
+    try:
+        return time.time() - float(entry.get("at") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _recent_escalation(config: BridgeConfig, sha256: str) -> str | None:
+    entry = _load_escalation_ledger(config).get(_ledger_key(config, sha256))
+    age = _entry_age(entry)
+    if age is not None and 0 <= age < POST_GUARD_ESCALATION_DEDUPE_SECONDS and entry.get("decisionId"):
+        return str(entry["decisionId"])
+    return None
+
+
+def _decision_still_open(client: Any, decision_id: str) -> bool:
+    """Reuse a card only while it is open; a resolved card (e.g. "false positive") lets a new one through."""
+    try:
+        resp = client.request("GET", f"/api/v1/decide/{decision_id}", spool_on_offline=False)
+    except Exception:
+        return True
+    if not getattr(resp, "ok", False):
+        # Offline or unknown: keep reusing rather than flood the inbox; a 404 means it's gone.
+        return getattr(resp, "status_code", 0) != 404
+    data = resp.data if isinstance(resp.data, dict) else {}
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else data
+    status = str(decision.get("status") or "OPEN").upper()
+    return status in ("OPEN", "PENDING", "CONTESTED", "ESCALATED")
+
+
+def _record_escalation(config: BridgeConfig, sha256: str, decision_id: str) -> None:
+    ledger = {}
+    for k, v in _load_escalation_ledger(config).items():
+        age = _entry_age(v)
+        if age is not None and age < POST_GUARD_ESCALATION_DEDUPE_SECONDS:
+            ledger[k] = v
+    ledger[_ledger_key(config, sha256)] = {"decisionId": decision_id, "at": time.time()}
+    try:
+        path = _escalation_ledger_path(config)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(ledger, indent=2) + "\n", encoding="utf-8")
+    except OSError as exc:
+        emit_stderr(f"PostGuard could not record the escalation: {exc}")
 
 
 def handle_post_guard(
@@ -3364,6 +3519,7 @@ def handle_post_guard(
                 max_scan_bytes=config.post_guard.max_scan_bytes,
                 allow_paths=config.post_guard.allow_paths,
                 allow_patterns=config.post_guard.allow_patterns,
+                workspace_root=str(config.workspace_root),
             )
             if not result.matched:
                 _write_json_stdout({}, stdout_stream=stdout_stream)
@@ -3454,6 +3610,7 @@ def handle_post_guard(
             max_scan_bytes=config.post_guard.max_scan_bytes,
             allow_paths=config.post_guard.allow_paths,
             allow_patterns=config.post_guard.allow_patterns,
+            workspace_root=str(config.workspace_root),
         )
         if not result.matched:
             _write_json_stdout({}, stdout_stream=stdout_stream)

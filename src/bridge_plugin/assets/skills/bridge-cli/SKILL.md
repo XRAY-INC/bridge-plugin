@@ -47,6 +47,7 @@ brg user --roster                            # View organization roster aliases 
 ## 2. Deterministic JSON Output & Semantic Exit Codes
 
 - When `stdout` is a non-TTY pipe (all headless agent subprocesses) or when `--json` is passed, `brg` emits **deterministic JSON on `stdout`** and routes human notices to `stderr`.
+- Two exceptions: `brg` with no command prints help text, and a usage error (unknown command or flag, missing argument) is printed by the argument parser to `stderr` with exit code `2` and nothing on `stdout`. Treat empty `stdout` with exit `2` as a usage error, not a block.
 - Always inspect the process exit code:
 
 | Exit Code | Constant | Meaning | Agent Action |

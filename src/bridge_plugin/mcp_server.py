@@ -1,4 +1,4 @@
-"""Stdio JSON-RPC 2.0 MCP Server for Bridge: 3 Resources, 3 Prompts, and 6 Consolidated Tools (<900 schema tokens)."""
+"""Stdio JSON-RPC 2.0 MCP Server for Bridge: 3 Resources, 3 Prompts, and 8 Consolidated Tools (<900 schema tokens)."""
 
 from __future__ import annotations
 
@@ -544,7 +544,7 @@ def call_mcp_tool_handler(
     config: BridgeConfig,
     client: BridgeClient,
 ) -> dict[str, Any]:
-    """Execute one of the 6 consolidated MCP tools and return an MCP CallToolResult dict."""
+    """Execute one of the 8 consolidated MCP tools and return an MCP CallToolResult dict."""
     args_dict = dict(arguments or {})
     if args_dict.get("internal") or args_dict.get("agency"):
         config = config.for_agency()
