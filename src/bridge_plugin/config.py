@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -100,6 +101,56 @@ def save_cached_roster(workspace_root: Path, raw_roster: Any) -> Path:
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return path
+
+
+# Words people type after `brg user` / `brg whoami` as if they were subcommands. Before PR #5,
+# `brg user list` saved "list" as the teammate identity, and every later seam, claim and decision
+# was sent as a teammate called "List". They are never an identity unless the roster has that alias.
+USER_ROSTER_WORDS = frozenset({"list", "ls", "roster", "team", "all"})
+USER_CLEAR_WORDS = frozenset({"clear", "reset", "unset", "none", "logout"})
+USER_SHOW_WORDS = frozenset({"show", "me", "current", "status"})
+RESERVED_USER_WORDS = USER_ROSTER_WORDS | USER_CLEAR_WORDS | USER_SHOW_WORDS
+
+_warned_reserved_identity = False
+
+
+def is_reserved_user_word(value: str | None, roster: Mapping[str, Any] | None = None) -> bool:
+    """True for a subcommand-like word that is not also a real roster alias."""
+    word = (value or "").strip().lower()
+    return bool(word) and word in RESERVED_USER_WORDS and word not in (roster or {})
+
+
+def reserved_identity_is_kept(
+    value: str | None,
+    email: str | None,
+    roster: Mapping[str, Any] | None = None,
+) -> bool:
+    """May `value` be used (or saved) as a teammate identity?
+
+    The one rule for both `brg user <word>` (save time) and every later command (resolve time):
+    - not a command word, or a roster alias of that name: yes
+    - a command word with an email whose mailbox is a different word (`brg user none
+      --email bob@acme.com`): yes, the email says who is meant
+    - a command word with no email, with only a display name, or with an email whose mailbox is
+      the word itself: no. Before PR #5, `brg user list` in a workspace with an `emailDomain`
+      saved `list` *and* the derived `list@acme.com`; that pair must not survive either.
+    """
+    if not is_reserved_user_word(value, roster):
+        return True
+    word = (value or "").strip().lower()
+    mailbox = (email or "").strip().lower().split("@", 1)[0]
+    return bool(mailbox) and mailbox != word
+
+
+def _warn_reserved_identity(word: str, source: str) -> None:
+    global _warned_reserved_identity
+    if _warned_reserved_identity:
+        return
+    _warned_reserved_identity = True
+    sys.stderr.write(
+        f"bridge: ignoring teammate identity '{word}' from {source}: it is a command word, not a "
+        "teammate. Run 'brg user --clear', then 'brg user <alias-or-email>'.\n"
+    )
 
 
 def resolve_user_identity(
@@ -1304,6 +1355,16 @@ def resolve_config(
         raw_user_email = str(creds.get("userEmail") or "").strip() or None
         raw_user_name = str(creds.get("userName") or "").strip() or None
         user_source = "credentials"
+
+    # A command word saved as an identity (see RESERVED_USER_WORDS) is no identity at all, unless
+    # the roster really has a teammate by that alias or an email names someone else
+    # (reserved_identity_is_kept, the same rule `brg user` applies when saving).
+    if not reserved_identity_is_kept(raw_user_ident, raw_user_email, combined_roster):
+        _warn_reserved_identity(str(raw_user_ident).strip().lower(), user_source)
+        raw_user_ident = None
+        raw_user_email = None
+        raw_user_name = None
+        user_source = "none"
 
     resolved_identity = resolve_user_identity(
         raw_user_ident,

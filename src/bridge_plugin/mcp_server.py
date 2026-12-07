@@ -205,6 +205,10 @@ MCP_TOOLS: list[dict[str, Any]] = [
                 "score": {"type": "integer", "minimum": 1, "maximum": 10},
                 "rationale": {"type": "string"},
                 "task_id": {"type": "string"},
+                # list filters, kept bare for the schema's 900-token budget: status is any
+                # DecisionStatus (case-insensitive), limit defaults to 25.
+                "status": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
             },
         },
     },
@@ -301,10 +305,7 @@ def build_context_snapshot(config: BridgeConfig, client: BridgeClient) -> dict[s
     custom_instructions: dict[str, Any] | None = load_cached_custom_instructions(config.workspace_root)
 
     if config.is_work_context and (config.is_authenticated or config.is_bound):
-        dec_params: dict[str, Any] = {"status": "OPEN"}
-        if config.repository:
-            dec_params["repository"] = config.repository
-        dec_resp = client.request("GET", "/api/v1/decide", params=dec_params, require_auth=False)
+        dec_resp = _fetch_open_decisions(config, client)
         if dec_resp.ok and isinstance(dec_resp.data.get("decisions"), list):
             open_decisions = dec_resp.data["decisions"]
 
@@ -371,18 +372,70 @@ def build_context_snapshot(config: BridgeConfig, client: BridgeClient) -> dict[s
     }
 
 
+OPEN_DECISIONS_PAGE = 100
+MCP_DECIDE_LIST_DEFAULT = 25
+
+
+def _decision_in_repository(decision: Any, repository: str) -> bool:
+    """The server's own repository rule (GET /api/v1/decide): the card's effective project, its
+    own or its blocked task's, has this repositoryFullName, or one ending in `/<repository>`."""
+    if not isinstance(decision, dict):
+        return False
+    project = decision.get("project") if isinstance(decision.get("project"), dict) else {}
+    repo = str(decision.get("repositoryFullName") or project.get("repositoryFullName") or "").lower()
+    want = repository.strip().lower()
+    return bool(repo) and (repo == want or repo.endswith(f"/{want}"))
+
+
+def _fetch_open_decisions(config: BridgeConfig, client: BridgeClient) -> Any:
+    """Open decisions for the context gate, with an honest truncation flag.
+
+    The server pages (`take`) before it applies `repository`, so asking for this repository's
+    cards returned a filtered remainder of the org's newest page. With 300 open cards in the org
+    and 5 for this repo, the old call got back whatever few of the 5 were in the newest 100, and
+    a length check on that remainder could never tell. So this asks for the org's newest page
+    without the repository filter, applies the server's own repository rule here, and flags
+    truncation from the size of the unfiltered page, which is the only number that can tell.
+    """
+    params: dict[str, Any] = {"status": "OPEN", "limit": OPEN_DECISIONS_PAGE}
+    resp = client.request("GET", "/api/v1/decide", params=params, require_auth=False)
+    if not (resp.ok and isinstance(resp.data, dict)):
+        return resp
+    decisions = resp.data.get("decisions")
+    if not isinstance(decisions, list):
+        return resp
+    page_full = len(decisions) >= OPEN_DECISIONS_PAGE
+    if config.repository:
+        decisions = [d for d in decisions if _decision_in_repository(d, config.repository)]
+        resp.data["decisions"] = decisions
+        resp.data["count"] = len(decisions)
+        resp.data["repository"] = config.repository
+    if page_full:
+        resp.data["truncated"] = True
+        resp.data["note"] = (
+            f"The org has at least {OPEN_DECISIONS_PAGE} open decisions, the server's page size; "
+            "older open decisions"
+            + (" for this repository" if config.repository else "")
+            + " may be missing."
+        )
+    return resp
+
+
 def read_mcp_resource(uri: str, config: BridgeConfig, client: BridgeClient) -> dict[str, Any]:
     """Resolve one of the 3 URI-addressed MCP resources."""
     if uri == "bridge://context":
         data = build_context_snapshot(config, client)
     elif uri == "bridge://decisions/open":
-        dec_params = {"status": "OPEN", "repository": config.repository} if config.repository else {"status": "OPEN"}
-        resp = client.request("GET", "/api/v1/decide", params=dec_params, require_auth=False)
+        resp = _fetch_open_decisions(config, client)
+        decisions = resp.data.get("decisions", []) if isinstance(resp.data.get("decisions"), list) else []
         data = {
             "ok": resp.ok,
             "uri": uri,
-            "decisions": resp.data.get("decisions", []),
+            "decisions": decisions,
         }
+        if resp.data.get("truncated"):
+            data["truncated"] = True
+            data["note"] = resp.data.get("note")
     elif uri == "bridge://tasks/active":
         repo_params = {"repository": config.repository} if config.repository else None
         tasks_resp = client.request("GET", "/api/v1/tasks", params=repo_params, require_auth=False)
@@ -510,7 +563,7 @@ def call_mcp_tool_handler(
                 roster=False,
                 clear=False,
             )
-            code = handle_user(ns, config, force_json=True, stdout_stream=buf)
+            code = handle_user(ns, config, client, force_json=True, stdout_stream=buf)
             result_data = buf.get_json()
         elif args_dict.get("write_topic") and args_dict.get("write_body"):
             from .commands.memory import handle_scratchpad_write
@@ -694,7 +747,15 @@ def call_mcp_tool_handler(
                 status=args_dict.get("status"),
                 urgency=args_dict.get("urgency"),
                 task=args_dict.get("task_id"),
-                limit=args_dict.get("limit", 25),
+                # Smaller than the CLI's 100: each card carries options, criteria, scores, votes and
+                # comments, so 100 of them is a large tool result for an agent. `limit` (1-100) and
+                # `status` are in the tool schema, and the result says when more exist. 0 or junk is
+                # passed through so it gets the CLI's INVALID_LIMIT, not a silent default.
+                limit=(
+                    MCP_DECIDE_LIST_DEFAULT
+                    if args_dict.get("limit") is None or args_dict.get("limit") == ""
+                    else args_dict.get("limit")
+                ),
             )
             code = handle_decide_list(ns, config, client, force_json=True, stdout_stream=buf)
         result_data = buf.get_json()

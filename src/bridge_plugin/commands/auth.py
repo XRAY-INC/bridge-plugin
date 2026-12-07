@@ -8,10 +8,15 @@ import shutil
 import stat
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from ..client import BridgeClient
 from ..config import (
+    RESERVED_USER_WORDS,
+    USER_CLEAR_WORDS,
+    USER_ROSTER_WORDS,
+    is_reserved_user_word,
+    reserved_identity_is_kept,
     BridgeConfig,
     clear_user_credentials,
     decode_api_key_claims,
@@ -304,26 +309,30 @@ def _fetch_server_roster_if_needed(
     return roster_map
 
 
-# Words people type as subcommands. Saved as an identity they made every later command run as
-# a teammate called "List" (e.g. `brg user list`), so they map to the real flags instead.
-_USER_ROSTER_WORDS = frozenset({"list", "ls", "roster", "team", "all"})
-_USER_CLEAR_WORDS = frozenset({"clear", "reset", "unset", "none", "logout"})
-_USER_SHOW_WORDS = frozenset({"show", "me", "current", "status"})
+def _normalize_user_subcommand(args: Any, roster: Mapping[str, Any] | None = None) -> None:
+    """Map subcommand-like words (`brg user list`, `clear`, `me`) to the real flags.
 
-
-def _normalize_user_subcommand(args: Any) -> None:
+    A word stays an identity when the roster has a teammate by that alias (a shared mailbox called
+    "team"), or when --email names someone (`brg user none --email bob@acme.com`). This is the same
+    rule `resolve_config` applies on every later command (`reserved_identity_is_kept`), so nothing
+    is saved here that the next command would throw away. A command word with only --name, or with
+    an email whose mailbox is the word itself, is refused (`args.reserved_word_refused`).
+    """
     ident = getattr(args, "identifier", None)
-    if not isinstance(ident, str):
+    if not isinstance(ident, str) or not is_reserved_user_word(ident, roster):
         return
     word = ident.strip().lower()
-    if word in _USER_ROSTER_WORDS:
-        args.identifier = None
+    email = getattr(args, "email", None)
+    if email or getattr(args, "name", None):
+        if not reserved_identity_is_kept(ident, email, roster):
+            args.reserved_word_refused = word
+        return
+    args.identifier = None
+    if word in USER_ROSTER_WORDS:
         args.roster = True
-    elif word in _USER_CLEAR_WORDS:
-        args.identifier = None
+    elif word in USER_CLEAR_WORDS:
         args.clear = True
-    elif word in _USER_SHOW_WORDS:
-        args.identifier = None
+        args.cleared_via_word = word
 
 
 def handle_user(
@@ -335,7 +344,22 @@ def handle_user(
     stdout_stream: Any = None,
 ) -> int:
     """View, set, list workspace roster aliases, or clear active teammate identity for shared-login setups."""
-    _normalize_user_subcommand(args)
+    ident = getattr(args, "identifier", None)
+    if isinstance(ident, str) and ident.strip().lower() in RESERVED_USER_WORDS:
+        # The roster tells a teammate called "team" from the word. Only the roster already on this
+        # machine (cached, project file, credentials) is consulted, never the network: `brg user
+        # clear` must not wait on a timeout offline, and `resolve_config` reads the same roster.
+        _normalize_user_subcommand(args, config.team_roster)
+    refused = getattr(args, "reserved_word_refused", None)
+    if refused:
+        emit_output(
+            {"ok": False, "error": "RESERVED_USER_WORD", "word": refused},
+            f"Error: '{refused}' is a brg command word, so it can't be a teammate alias on its own. "
+            "Pass --email with the teammate's own address, or add a roster alias by that name.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_ERROR
     if getattr(args, "roster", False):
         roster_map = _fetch_server_roster_if_needed(config, client)
         roster_list: list[dict[str, Any]] = []
@@ -383,9 +407,14 @@ def handle_user(
             "scope": scope_label,
             "path": str(target_path),
         }
+        message = f"Cleared Bridge teammate identity ({scope_label})."
+        if getattr(args, "cleared_via_word", None) == "logout":
+            # `brg user logout` clears who you act as; it does not sign this machine out.
+            payload["apiKeyKept"] = True
+            message += " Your API key is still saved; run 'brg auth logout' to sign out."
         emit_output(
             payload,
-            f"Cleared Bridge teammate identity ({scope_label}).",
+            message,
             force_json=force_json,
             stdout_stream=stdout_stream,
         )

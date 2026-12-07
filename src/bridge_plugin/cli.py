@@ -79,7 +79,7 @@ from .commands.tasks import (
     handle_tasks_update,
     handle_tasks_verify,
 )
-from .config import resolve_config
+from .config import USER_SHOW_WORDS, resolve_config
 from .mcp_server import run_stdio_server
 from .runtime import (
     EXIT_ERROR,
@@ -398,7 +398,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--limit",
         type=int,
         default=100,
-        help="Max decisions (the server returns at most 100; a note says when more may exist).",
+        help="Max decisions, 1-100; larger values are clamped to 100, the server's page size. A note says when more exist.",
     )
     dec_list_p.add_argument("--json", action="store_true", default=False)
 
@@ -929,7 +929,10 @@ def run_cli(
     if cmd == "whoami":
         if (
             getattr(args, "identifier", None)
-            and str(args.identifier).strip().lower() in ("show", "me", "current", "status")
+            and not getattr(args, "email", None)
+            and not getattr(args, "name", None)
+            and str(args.identifier).strip().lower() in USER_SHOW_WORDS
+            and str(args.identifier).strip().lower() not in (config.team_roster or {})
         ):
             args.identifier = None
         if getattr(args, "identifier", None) or getattr(args, "email", None) or getattr(args, "roster", False) or getattr(args, "clear", False):
