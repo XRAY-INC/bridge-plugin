@@ -315,8 +315,10 @@ def test_cli31_user_refuses_a_bare_word_that_is_not_a_teammate(tmp_path: Path, w
 def test_cli31_user_refuses_unknown_words_even_with_an_email_domain(tmp_path: Path) -> None:
     folder = tmp_path / "ws"
     bind(folder, repository="acme/web", emailDomain="acme.test")
+    # No cached roster: the server's roster is asked, and it has no "help" either.
+    rec = Recorder(lambda c: (200, {"ok": True, "teamRoster": [{"alias": "kate", "email": "kate@acme.test"}]}))
 
-    code, out = cli(["whoami", "help"], folder, env_for(tmp_path))
+    code, out = cli(["whoami", "help"], folder, env_for(tmp_path), rec)
 
     assert code == EXIT_ERROR, out
     assert json.loads(out)["error"] == "UNKNOWN_TEAMMATE"
@@ -494,7 +496,7 @@ def test_cli34_start_refuses_an_unknown_task(tmp_path: Path) -> None:
     assert json.loads(out)["error"] == "TASK_NOT_FOUND"
     assert not [c for c in rec.calls if c["method"] == "PATCH"]
     cfg = resolve_config(cwd=folder, env=env)
-    assert get_branch_state(cfg, branch="feat/task_typo-task-typo") == {}
+    assert get_branch_state(cfg, branch="feat/task_typo-task-typo")["taskId"] is None
 
 
 def test_cli34_start_stops_when_the_server_refuses_the_status_change(tmp_path: Path) -> None:
@@ -508,7 +510,7 @@ def test_cli34_start_stops_when_the_server_refuses_the_status_change(tmp_path: P
     assert code != EXIT_OK, out
     assert json.loads(out)["ok"] is False
     cfg = resolve_config(cwd=folder, env=env)
-    assert get_branch_state(cfg, branch="feat/task_1-add-pkce") == {}
+    assert get_branch_state(cfg, branch="feat/task_1-add-pkce")["taskId"] is None
 
 
 def test_cli34_start_skips_the_patch_for_a_task_already_in_progress(tmp_path: Path) -> None:

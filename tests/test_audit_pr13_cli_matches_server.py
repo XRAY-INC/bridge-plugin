@@ -185,7 +185,9 @@ def test_cli1_mcp_sees_brg_init_after_the_session_started(tmp_path: Path) -> Non
 
 def test_cli17_mcp_identity_switch_applies_on_the_next_call_and_leaves_gitignore(tmp_path: Path) -> None:
     folder = tmp_path / "ws"
-    bind(folder, "org_a", repository="acme/ws", emailDomain="acme.test")
+    # "bob" is a roster alias: since audit PR 14 (CLI-31) a bare word that the roster does not know
+    # is refused rather than turned into <word>@<emailDomain>.
+    bind(folder, "org_a", repository="acme/ws", emailDomain="acme.test", teamRoster=[{"handle": "bob", "name": "Bob"}])
     gitignore = folder / ".gitignore"
     gitignore.write_text("node_modules/\n", encoding="utf-8")
     (folder / ".git").mkdir()

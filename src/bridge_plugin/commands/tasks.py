@@ -73,9 +73,12 @@ def handle_tasks_list(
     if refusal is not None:
         emit_output(refusal, format_response_error(refusal), force_json=force_json, stdout_stream=stdout_stream)
         return EXIT_AUTH_MISSING
-    resp = client.request("GET", "/api/v1/tasks")
-    tasks = resp.data.get("tasks", []) if isinstance(resp.data.get("tasks"), list) else []
     status_filter = str(getattr(args, "status", "") or "").strip().upper()
+    # The server leaves canceled and archived tasks out unless asked (GET /api/v1/tasks
+    # `includeArchived`), so a CANCELED filter on the default list was always empty.
+    params = {"includeArchived": "true"} if status_filter == "CANCELED" else None
+    resp = client.request("GET", "/api/v1/tasks", params=params)
+    tasks = resp.data.get("tasks", []) if isinstance(resp.data.get("tasks"), list) else []
     if status_filter:
         tasks = [
             t for t in tasks
@@ -178,6 +181,13 @@ def handle_tasks_create(
     external_url = getattr(args, "external_url", None)
     tier = str(getattr(args, "tier", "UNVERIFIED") or "UNVERIFIED").strip().upper()
     proof = getattr(args, "proof", None)
+    warnings: list[str] = []
+    if tier != "UNVERIFIED" and not str(proof or "").strip():
+        # POST /api/v1/tasks keeps a tier only with a stated proof; without one it records UNVERIFIED.
+        warnings.append(
+            f"--tier {tier} without --proof: Bridge records the task as UNVERIFIED. "
+            "Pass --proof with what shows the work is done to keep the tier."
+        )
 
     refusal = _unbound_task_error(config)
     if refusal is not None:
@@ -250,20 +260,29 @@ def handle_tasks_create(
     )
     task_obj = resp.data.get("task") if isinstance(resp.data.get("task"), dict) else {}
     task_id = task_obj.get("id") or resp.data.get("id")
+    # The server returns the existing task, with `deduplicated: true`, when one with the same
+    # title was created in the last 10 seconds: nothing new was created.
+    reused = bool(resp.ok and resp.data.get("deduplicated"))
     out = {
         **resp.data,
         "taskId": task_id,
+        "reused": reused,
         "idempotencyKey": idempotency_key,
         "apiUrl": config.api_url,
     }
-    human = (
+    if warnings:
+        out["warnings"] = warnings
+    human_lines = [
         f"[SPOOLED] Queued task creation: {title.strip()}"
         if resp.spooled
+        else f"Reused task {task_id} (a task with this title was created moments ago): {title.strip()}"
+        if reused
         else f"Created task {task_id}: {title.strip()}"
         if resp.ok
         else f"Error creating task: {format_response_error(resp.data, resp.error)[len('Error: '):]}"
-    )
-    emit_output(out, human, force_json=force_json, stdout_stream=stdout_stream)
+    ]
+    human_lines.extend(f"Warning: {w}" for w in warnings)
+    emit_output(out, human_lines, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
 
 
@@ -294,10 +313,14 @@ def handle_tasks_update(
     if parent_id is not None:
         body["parentTaskId"] = str(parent_id).strip() or None
         body["externalParentRef"] = str(parent_id).strip() or None
-    reason = getattr(args, "reason", None)
-    if reason is not None:
-        body["aiJudgeReasoning"] = str(reason).strip()[:500]
-        body["decisionRationale"] = str(reason).strip()[:500]
+    reason = str(getattr(args, "reason", None) or "").strip()
+    if reason:
+        # A note joins the task's context-note history; it no longer overwrites the AI judge's
+        # verification reasoning (aiJudgeReasoning) with each update.
+        body["contextNote"] = {"note": reason[:5000]}
+        if body.get("status") == "BLOCKED_ON_DECISION":
+            # Why it is blocked: the server copies this onto the task's blocked children.
+            body["decisionRationale"] = reason[:500]
     tier = getattr(args, "tier", None)
     if tier:
         body["verificationTier"] = str(tier).strip().upper()
@@ -404,10 +427,26 @@ def handle_tasks_start(
     target_task: dict[str, Any] | None = None
     task_map: dict[str, dict[str, Any]] = {}
 
-    # Attempt to fetch task metadata when authenticated/bound and online
-    if config.is_authenticated or config.is_bound:
+    warnings: list[str] = []
+    server_checked = False
+    # Look the task up when this machine can reach Bridge. Without a key, or offline, the branch is
+    # still bound locally, and the result says the task was neither checked nor marked started.
+    if config.is_authenticated and config.is_work_context:
         resp = client.request("GET", "/api/v1/tasks", require_auth=False)
+        if not resp.ok and resp.status_code not in (0, 503):
+            emit_output(
+                {**resp.data, "ok": False, "taskId": task_id},
+                f"Error looking up task {task_id}: {format_response_error(resp.data, resp.error)[len('Error: '):]}",
+                force_json=force_json,
+                stdout_stream=stdout_stream,
+            )
+            return resp.exit_code or EXIT_ERROR
+        if not resp.ok:
+            warnings.append(
+                f"Could not reach Bridge ({resp.error}): task {task_id} was not checked or marked IN_PROGRESS."
+            )
         if resp.ok and isinstance(resp.data.get("tasks"), list):
+            server_checked = True
             for item in resp.data["tasks"]:
                 if isinstance(item, dict):
                     tid = str(item.get("id") or "")
@@ -420,6 +459,24 @@ def handle_tasks_start(
                         target_task = item
                         task_title = task_title or str(item.get("title") or "")
                         task_status = str(item.get("status") or "TODO").upper()
+
+    if server_checked and target_task is None:
+        payload = {
+            "ok": False,
+            "error": "TASK_NOT_FOUND",
+            "taskId": task_id,
+            "message": (
+                f"No open task '{task_id}' in this organization (by id or external id). "
+                "Check the id with 'brg tasks list'; canceled tasks are not started."
+            ),
+        }
+        emit_output(
+            payload,
+            f"Error: TASK_NOT_FOUND: no open task '{task_id}'. Check the id with 'brg tasks list'.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_ERROR
 
     if target_task:
         curr_task = target_task
@@ -468,6 +525,33 @@ def handle_tasks_start(
             stdout_stream=stdout_stream,
         )
         return EXIT_CONCURRENCY_BLOCK
+
+    # Mark it started on the board before touching git, so a refusal leaves nothing half-done.
+    server_status_updated = False
+    if target_task is not None and task_status not in ("IN_PROGRESS",):
+        patch_body: dict[str, Any] = {
+            "taskId": str(target_task.get("id") or task_id),
+            "status": "IN_PROGRESS",
+        }
+        if config.organization_id:
+            patch_body["organizationId"] = config.organization_id
+        patch_resp = client.request("PATCH", "/api/v1/tasks", json_body=patch_body)
+        if not patch_resp.ok:
+            emit_output(
+                {**patch_resp.data, "ok": False, "taskId": task_id},
+                f"Error marking task {task_id} IN_PROGRESS: "
+                f"{format_response_error(patch_resp.data, patch_resp.error)[len('Error: '):]}",
+                force_json=force_json,
+                stdout_stream=stdout_stream,
+            )
+            return patch_resp.exit_code or EXIT_ERROR
+        server_status_updated = True
+        task_status = "IN_PROGRESS"
+    elif target_task is None and not warnings:
+        warnings.append(
+            f"No API key or unbound folder: task {task_id} was not checked or marked IN_PROGRESS in Bridge "
+            "(the branch is bound on this machine only)."
+        )
 
     slug = _slugify(getattr(args, "slug", None) or task_title or task_id)
     branch_name = getattr(args, "branch", None) or f"feat/{task_id}-{slug}"
@@ -523,13 +607,21 @@ def handle_tasks_start(
         "worktreePath": worktree_path,
         "boundState": bound,
         "statePath": str(config.state_path),
+        "serverChecked": server_checked,
+        "serverStatusUpdated": server_status_updated,
     }
+    if target_task is not None:
+        payload["status"] = task_status
+    if warnings:
+        payload["warnings"] = warnings
     human_lines = [
-        f"Started task {task_id} on branch '{branch_name}'",
+        f"Started task {task_id} on branch '{branch_name}'"
+        + (" (marked IN_PROGRESS in Bridge)" if server_status_updated else ""),
         f"  State Bound : {config.state_path} ({branch_name} -> {task_id})",
     ]
     if worktree_path:
         human_lines.append(f"  Worktree    : {worktree_path}")
+    human_lines.extend(f"Warning: {w}" for w in warnings)
 
     emit_output(payload, human_lines, force_json=force_json, stdout_stream=stdout_stream)
     return EXIT_OK

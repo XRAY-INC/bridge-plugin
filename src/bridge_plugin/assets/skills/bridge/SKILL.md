@@ -44,7 +44,8 @@ brg status --json
 ### Step 2 — Issue-Driven Branching & Scope Reservation
 When starting work on a task or queued agent job:
 ```bash
-# Bind branch -> taskId in .bridge/state.json and check out feat/<taskId>-<slug>
+# Mark the task IN_PROGRESS, bind branch -> taskId in .bridge/state.json and check out feat/<taskId>-<slug>
+# (exits 1 with TASK_NOT_FOUND for an id Bridge doesn't know)
 brg tasks start <taskId> --slug <short-slug>
 
 # Or claim a dispatched agent job

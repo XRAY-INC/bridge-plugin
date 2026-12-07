@@ -41,6 +41,7 @@ from ..runtime import (
     EXIT_OK,
     detect_git_branch,
     detect_git_repo_slug,
+    detect_git_root,
     detect_runtime_context,
     emit_output,
     format_table,
@@ -488,8 +489,36 @@ def handle_user(
         return EXIT_OK
 
     roster_map = dict(config.team_roster)
-    if raw_ident and "@" not in str(raw_ident) and str(raw_ident).strip().lower() not in roster_map and not config.email_domain:
+    bare_word = bool(raw_ident) and "@" not in str(raw_ident)
+    if bare_word and str(raw_ident).strip().lower() not in roster_map:
         roster_map = _fetch_server_roster_if_needed(config, client)
+    if (
+        bare_word
+        and str(raw_ident).strip().lower() not in roster_map
+        and not explicit_email
+        and not explicit_name
+    ):
+        # A bare word is a teammate only when the roster knows it. Anything else is far more often
+        # a mistyped command (`brg user help`, `set`, `switch`) than a person, and saving it made
+        # every later seam, claim and decision come from a teammate called "Help".
+        word = str(raw_ident).strip()
+        emit_output(
+            {
+                "ok": False,
+                "error": "UNKNOWN_TEAMMATE",
+                "identifier": word,
+                "message": (
+                    f"'{word}' is not an alias in this organization's roster. Pass an email address "
+                    f"('brg user {word}@<domain>'), add --email/--name to set it anyway, or see "
+                    "'brg user --roster'."
+                ),
+            },
+            f"Error: '{word}' is not a teammate alias in the roster. Use an email address, add "
+            "--email or --name to set it anyway, or see 'brg user --roster'.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_ERROR
 
     resolved = resolve_user_identity(
         raw_ident,
@@ -612,6 +641,34 @@ def _ignore_local_state(root: Path) -> bool:
     return True
 
 
+def _init_repository(args: Any, config: BridgeConfig, project_name: str | None) -> str:
+    """The repository `brg init` binds: the git repository's name wins over the project name.
+
+    Order: --repo; BRIDGE_REPO; the repository this folder is already bound to; the git
+    repository (remote slug, or its folder); and only for a folder outside git, the project
+    name, then the folder name. A project is a grouping, not a repository: using its name as the
+    repository made seams from this checkout miss every other checkout of the same repo. A bound
+    repository equal to the project name inside git is that old mistake and is replaced.
+    """
+    explicit = str(getattr(args, "repo", None) or config.env.get("BRIDGE_REPO") or "").strip()
+    if explicit:
+        return explicit
+    in_git = detect_git_root(cwd=config.workspace_root) is not None
+    bound_repo = ""
+    if config.config_path is not None:
+        try:
+            file_data = json.loads(Path(config.config_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            file_data = {}
+        if isinstance(file_data, dict):
+            bound_repo = str(file_data.get("repository") or file_data.get("repo") or "").strip()
+    if bound_repo and not (in_git and project_name and bound_repo == project_name):
+        return bound_repo
+    if in_git:
+        return detect_git_repo_slug(cwd=config.workspace_root, env=config.env).strip()
+    return (project_name or detect_git_repo_slug(cwd=config.workspace_root, env=config.env)).strip()
+
+
 def handle_init(
     args: Any,
     config: BridgeConfig,
@@ -653,12 +710,7 @@ def handle_init(
         or config.client_name
         or ""
     ).strip() or None
-    repo = (
-        getattr(args, "repo", None)
-        or project_name
-        or config.repository
-        or detect_git_repo_slug(cwd=config.workspace_root)
-    ).strip()
+    repo = _init_repository(args, config, project_name)
     api_url = (getattr(args, "url", None) or config.api_url or DEFAULT_API_URL).strip()
     agency_org_id = (
         getattr(args, "agency_org", None)
