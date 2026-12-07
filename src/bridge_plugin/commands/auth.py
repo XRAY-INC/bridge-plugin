@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+import re
 import os
 import shutil
 import stat
@@ -1011,12 +1013,22 @@ def _install_skill_bundle(skills_root: Path, files_written: list[str]) -> None:
 
 
 CLAUDE_POST_GUARD_MATCHER = "WebFetch|WebSearch|mcp__.*|Bash|Read"
-GUARD_HOOK_TIMEOUT_SECONDS = 10
+GUARD_HOOK_TIMEOUT_SECONDS = 30
+
+
+_RE_SETUP_GUARD_COMMAND = re.compile(r"^\s*(?:\S*/)?(?:brg|bridge) guard(?: --post)?\s*$")
+CLAUDE_PLUGIN_KEY = "bridge@bridge-plugin"
 
 
 def _is_bridge_guard_command(command: Any) -> bool:
-    cmd = str(command or "")
-    return "brg guard" in cmd or "bridge guard" in cmd
+    """Exactly the commands `brg setup` writes (`[/abs/path/]brg guard [--post]`), nothing a user wrapped."""
+    return bool(_RE_SETUP_GUARD_COMMAND.match(str(command or "")))
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    tmp = path.with_name(f".{path.name}.bridge-tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def claude_bridge_plugin_enabled(settings_path: Path) -> bool:
@@ -1034,7 +1046,7 @@ def claude_bridge_plugin_enabled(settings_path: Path) -> bool:
     enabled = data.get("enabledPlugins") if isinstance(data, dict) else None
     if not isinstance(enabled, dict):
         return False
-    return any(str(key).split("@", 1)[0] == "bridge" and value is True for key, value in enabled.items())
+    return enabled.get(CLAUDE_PLUGIN_KEY) is True
 
 
 def _remove_claude_setup_copies(home_dir: Path, files_written: list[str]) -> list[str]:
@@ -1076,14 +1088,25 @@ def _remove_claude_setup_copies(home_dir: Path, files_written: list[str]) -> lis
             if changed:
                 if not hooks_section:
                     data.pop("hooks", None)
-                settings_path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+                _write_json_atomic(settings_path, data)
                 files_written.append(str(settings_path))
+    # Skill copies are moved, not deleted, so hand edits survive (~/.config/bridge/removed-skills/<stamp>/).
     skills_root = home_dir / ".claude" / "skills"
+    backup_root = home_dir / ".config" / "bridge" / "removed-skills" / time.strftime("%Y%m%dT%H%M%S")
     for skill_name in SKILL_BUNDLE_NAMES:
         skill_dir = skills_root / skill_name
-        if skill_dir.is_dir() and not skill_dir.is_symlink():
-            shutil.rmtree(skill_dir, ignore_errors=True)
-            removed.append(str(skill_dir))
+        skill_md = skill_dir / "SKILL.md"
+        if skill_dir.is_symlink() or not skill_md.is_file():
+            continue
+        try:
+            head = skill_md.read_text(encoding="utf-8")[:400]
+        except OSError:
+            continue
+        if f"name: {skill_name}" not in head:
+            continue
+        backup_root.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(skill_dir), str(backup_root / skill_name))
+        removed.append(str(skill_dir))
     return removed
 ANTIGRAVITY_POST_GUARD_MATCHER = (
     "search_web|browser_.*|mcp_.*|call_mcp_tool|read_resource|run_command|read_file"
@@ -1510,18 +1533,24 @@ def handle_setup(
                 api_url=config.api_url,
                 report=setup_report,
             )
-        mcp_path = root / ".mcp.json"
-        existing = {}
-        if mcp_path.is_file():
-            try:
-                existing = json.loads(mcp_path.read_text(encoding="utf-8"))
-            except Exception:
-                existing = {}
-        existing.setdefault("mcpServers", {})["bridge"] = mcp_entry
-        mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
-        files_written.append(str(mcp_path))
+        if claude_bridge_plugin_enabled(home_dir / ".claude" / "settings.json"):
+            # The plugin already provides the MCP server and skills; a project copy would load
+            # them twice. Existing project files are left alone (they may be committed for teammates).
+            setup_report["claudePlugin"] = "enabled"
+            setup_report["skippedProjectFiles"] = [str(root / ".mcp.json"), str(root / ".claude" / "skills")]
+        else:
+            mcp_path = root / ".mcp.json"
+            existing = {}
+            if mcp_path.is_file():
+                try:
+                    existing = json.loads(mcp_path.read_text(encoding="utf-8"))
+                except Exception:
+                    existing = {}
+            existing.setdefault("mcpServers", {})["bridge"] = mcp_entry
+            mcp_path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+            files_written.append(str(mcp_path))
 
-        _install_skill_bundle(root / ".claude" / "skills", files_written)
+            _install_skill_bundle(root / ".claude" / "skills", files_written)
 
     elif target == "cursor":
         if global_scope:

@@ -471,11 +471,38 @@ def _cache_owner(config: BridgeConfig) -> Path | None:
     return config.workspace_root if config.git_dir is None else None
 
 
-def prune_orphan_snapshot_caches(config: BridgeConfig) -> dict[str, Any]:
-    """Delete non-git snapshot caches whose recorded folder no longer exists.
+def _owner_is_gone(owner: Path, scan_root: Path) -> bool:
+    """True only for a recorded folder under scan_root that is really gone.
+
+    Folders outside the scan root, on a volume that isn't mounted (/Volumes/<name>, /media,
+    /mnt), or that can't be checked are kept: a moved folder or an unplugged drive must not
+    lose its savepoints.
+    """
+    try:
+        owner.relative_to(scan_root)
+    except ValueError:
+        return False
+    parts = owner.parts
+    for mount_prefix in (("/", "Volumes"), ("/", "media"), ("/", "mnt")):
+        if parts[:2] == mount_prefix and len(parts) > 2:
+            mount = Path(*parts[:3])
+            try:
+                if not mount.exists():
+                    return False
+            except OSError:
+                return False
+    try:
+        return not owner.exists()
+    except OSError:
+        return False
+
+
+def prune_orphan_snapshot_caches(config: BridgeConfig, scan_root: Path) -> dict[str, Any]:
+    """Delete non-git snapshot caches whose recorded folder under scan_root no longer exists.
 
     Caches written before 0.9.1 carry no folder path; they are counted, never deleted.
     """
+    scan_root = scan_root.resolve()
     root = config.cache_dir / "snapshots"
     deleted: list[str] = []
     unattributed = 0
@@ -492,7 +519,7 @@ def prune_orphan_snapshot_caches(config: BridgeConfig) -> dict[str, Any]:
             if not isinstance(owner, str) or not owner:
                 unattributed += 1
                 continue
-            if Path(owner).exists():
+            if not _owner_is_gone(Path(owner), scan_root):
                 continue
             size = _dir_size_bytes(cache)
             shutil.rmtree(cache, ignore_errors=True)
@@ -1860,7 +1887,7 @@ def handle_savepoint(
                     or st["reclaimedBytes"]
                 ):
                     results.append(st)
-            orphans = prune_orphan_snapshot_caches(config)
+            orphans = prune_orphan_snapshot_caches(config, scan_root)
             totals["reclaimedBytes"] += orphans["reclaimedBytes"]
             totals["deletedOrphanCaches"] = orphans["deletedOrphanCaches"]
             totals["unattributedCaches"] = orphans["unattributedCaches"]
@@ -3117,7 +3144,7 @@ def _maybe_escalate_afk_blocking_decision(
     # One card per payload (audit CLI-24): the same output read again within the window
     # reuses the card already filed instead of filing another BLOCKING decision.
     already = _recent_escalation(config, result.sha256)
-    if already:
+    if already and _decision_still_open(client, already):
         return already
     try:
         runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
@@ -3174,7 +3201,10 @@ def _maybe_escalate_afk_blocking_decision(
             decision_obj = data.get("decision") if isinstance(data.get("decision"), dict) else {}
             decision_id = decision_obj.get("id") or data.get("decisionId") or data.get("id")
             if decision_id:
-                _record_escalation(config, result.sha256, str(decision_id))
+                try:
+                    _record_escalation(config, result.sha256, str(decision_id))
+                except Exception as exc:  # never lose the card id over the ledger
+                    emit_stderr(f"PostGuard could not record the escalation: {exc}")
                 return str(decision_id)
     except Exception as exc:
         emit_stderr(f"PostGuard blocking decision escalation skipped: {exc}")
@@ -3197,27 +3227,49 @@ def _load_escalation_ledger(config: BridgeConfig) -> dict[str, Any]:
         return {}
 
 
-def _recent_escalation(config: BridgeConfig, sha256: str) -> str | None:
-    entry = _load_escalation_ledger(config).get(sha256)
+def _ledger_key(config: BridgeConfig, sha256: str) -> str:
+    return f"{config.organization_id or '-'}:{sha256}"
+
+
+def _entry_age(entry: Any) -> float | None:
     if not isinstance(entry, dict):
         return None
     try:
-        age = time.time() - float(entry.get("at") or 0)
+        return time.time() - float(entry.get("at") or 0)
     except (TypeError, ValueError):
         return None
-    if 0 <= age < POST_GUARD_ESCALATION_DEDUPE_SECONDS and entry.get("decisionId"):
+
+
+def _recent_escalation(config: BridgeConfig, sha256: str) -> str | None:
+    entry = _load_escalation_ledger(config).get(_ledger_key(config, sha256))
+    age = _entry_age(entry)
+    if age is not None and 0 <= age < POST_GUARD_ESCALATION_DEDUPE_SECONDS and entry.get("decisionId"):
         return str(entry["decisionId"])
     return None
 
 
+def _decision_still_open(client: Any, decision_id: str) -> bool:
+    """Reuse a card only while it is open; a resolved card (e.g. "false positive") lets a new one through."""
+    try:
+        resp = client.request("GET", f"/api/v1/decide/{decision_id}", spool_on_offline=False)
+    except Exception:
+        return True
+    if not getattr(resp, "ok", False):
+        # Offline or unknown: keep reusing rather than flood the inbox; a 404 means it's gone.
+        return getattr(resp, "status_code", 0) != 404
+    data = resp.data if isinstance(resp.data, dict) else {}
+    decision = data.get("decision") if isinstance(data.get("decision"), dict) else data
+    status = str(decision.get("status") or "OPEN").upper()
+    return status in ("OPEN", "PENDING", "CONTESTED", "ESCALATED")
+
+
 def _record_escalation(config: BridgeConfig, sha256: str, decision_id: str) -> None:
-    now = time.time()
-    ledger = {
-        k: v
-        for k, v in _load_escalation_ledger(config).items()
-        if isinstance(v, dict) and now - float(v.get("at") or 0) < POST_GUARD_ESCALATION_DEDUPE_SECONDS
-    }
-    ledger[sha256] = {"decisionId": decision_id, "at": now}
+    ledger = {}
+    for k, v in _load_escalation_ledger(config).items():
+        age = _entry_age(v)
+        if age is not None and age < POST_GUARD_ESCALATION_DEDUPE_SECONDS:
+            ledger[k] = v
+    ledger[_ledger_key(config, sha256)] = {"decisionId": decision_id, "at": time.time()}
     try:
         path = _escalation_ledger_path(config)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -3467,6 +3519,7 @@ def handle_post_guard(
                 max_scan_bytes=config.post_guard.max_scan_bytes,
                 allow_paths=config.post_guard.allow_paths,
                 allow_patterns=config.post_guard.allow_patterns,
+                workspace_root=str(config.workspace_root),
             )
             if not result.matched:
                 _write_json_stdout({}, stdout_stream=stdout_stream)
@@ -3557,6 +3610,7 @@ def handle_post_guard(
             max_scan_bytes=config.post_guard.max_scan_bytes,
             allow_paths=config.post_guard.allow_paths,
             allow_patterns=config.post_guard.allow_patterns,
+            workspace_root=str(config.workspace_root),
         )
         if not result.matched:
             _write_json_stdout({}, stdout_stream=stdout_stream)

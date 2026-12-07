@@ -59,17 +59,18 @@ class BridgeClient:
         *,
         idempotency_key: str | None = None,
         extra_headers: Mapping[str, str] | None = None,
+        anonymous: bool = False,
     ) -> dict[str, str]:
         headers: dict[str, str] = {
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": f"bridge-plugin/{__version__} ({self.agent_id})",
         }
-        if self.config.api_key:
+        if self.config.api_key and not anonymous:
             key = self.config.api_key.strip()
             headers["Authorization"] = f"Bearer {key}"
             headers["x-api-key"] = key
-        if self.config.organization_id:
+        if self.config.organization_id and not anonymous:
             headers["x-organization-id"] = self.config.organization_id.strip()
         if idempotency_key:
             headers["x-idempotency-key"] = idempotency_key
@@ -88,6 +89,7 @@ class BridgeClient:
         spool_on_offline: bool = False,
         require_auth: bool = True,
         allow_unbound: bool = False,
+        anonymous: bool = False,
     ) -> BridgeResponse:
         """Perform an HTTP request to Bridge or spool mutations when offline.
 
@@ -144,7 +146,7 @@ class BridgeClient:
         if json_body is not None:
             body_bytes = json.dumps(json_body).encode("utf-8")
 
-        headers = self.build_headers(idempotency_key=idempotency_key)
+        headers = self.build_headers(idempotency_key=idempotency_key, anonymous=anonymous)
 
         # Simulate offline mode when BRIDGE_OFFLINE=1 is set
         offline_val = (

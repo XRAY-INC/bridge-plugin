@@ -76,7 +76,7 @@ pipx install --force git+https://github.com/XRAY-INC/bridge-plugin.git
 /plugin install bridge@bridge-plugin
 ```
 
-**Claude Code: use only one install path for hooks and skills.** The plugin registers the guard hooks (`brg guard`, `brg guard --post`), the skills and the MCP server itself. When it is enabled, `bridge setup` (and `install.sh`) no longer writes a second copy into `~/.claude`, and removes the copies an earlier setup run wrote; it still adds the status-bar hook. If you enable the plugin after running setup, run `bridge setup claude --global` once to clear the old copies. Without the plugin, setup writes the hooks and skills into `~/.claude` as before. The plugin still needs the `brg` CLI from step 2 on your `PATH`, because its hooks run `brg guard`. Check that the plugin and the CLI match the server with `brg version`.
+**Claude Code: use only one install path for hooks and skills.** The plugin registers the guard hooks (`brg guard`, `brg guard --post`), the skills and the MCP server itself. When it is enabled, `bridge setup` (and `install.sh`) no longer writes a second copy into `~/.claude`, and removes the copies an earlier setup run wrote; it still adds the status-bar hook. If you enable the plugin after running setup, run `bridge setup claude --global` once to clear the old copies. Without the plugin, setup writes the hooks and skills into `~/.claude` as before. The plugin still needs the `brg` CLI from step 2: its hooks run `~/.local/bin/brg guard` (the uv/pipx install location), or `brg` on `PATH` if that file doesn't exist. Check that the plugin and the CLI match the server with `brg version`.
 
 ### 4. One-Command Agent & Git Hook Setup
 

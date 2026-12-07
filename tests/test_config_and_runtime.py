@@ -309,9 +309,11 @@ def test_auth_init_status_and_setup_commands(tmp_path: Path) -> None:
     assert status_data["repository"] == "acme/api"
 
     # 5. Setup targets (claude, cursor, git-hooks)
+    # A fake HOME, so the developer's own ~/.claude (e.g. the Bridge plugin enabled) can't change the result
+    setup_env = {**env, "HOME": str(tmp_path / "fake_home")}
     for target in ("claude", "cursor", "antigravity", "codex", "git-hooks"):
         out_setup = FakeTTYBuffer(tty=False)
-        assert run_cli(["setup", target], cwd=tmp_path, env=env, stdout_stream=out_setup) == EXIT_OK
+        assert run_cli(["setup", target], cwd=tmp_path, env=setup_env, stdout_stream=out_setup) == EXIT_OK
     assert (tmp_path / ".mcp.json").is_file()
     assert (tmp_path / ".cursor" / "mcp.json").is_file()
     assert (tmp_path / ".claude" / "skills" / "bridge" / "SKILL.md").is_file()

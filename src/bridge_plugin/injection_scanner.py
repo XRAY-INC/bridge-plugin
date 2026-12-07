@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import hashlib
 import re
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -130,10 +131,23 @@ def _code_span_ranges(text: str) -> list[tuple[int, int]]:
     return [(m.start(), m.end()) for m in _RE_CODE_SPANS.finditer(text)]
 
 
-def is_documentation_path(target_path: str | None) -> bool:
-    if not target_path:
+_UNTRUSTED_DOC_DIRS = frozenset({"node_modules", ".venv", "venv", "site-packages", "vendor", "dist", "build", "downloads"})
+
+
+def is_documentation_path(target_path: str | None, workspace_root: str | None = None) -> bool:
+    """A documentation file inside the bound workspace (never dependencies or downloads)."""
+    if not target_path or not workspace_root:
         return False
-    return str(target_path).lower().endswith(DOCUMENTATION_SUFFIXES)
+    if not str(target_path).lower().endswith(DOCUMENTATION_SUFFIXES):
+        return False
+    try:
+        root = Path(workspace_root).resolve()
+        target = Path(target_path)
+        target = (target if target.is_absolute() else root / target).resolve()
+        rel = target.relative_to(root)
+    except (OSError, ValueError):
+        return False
+    return not any(part.lower() in _UNTRUSTED_DOC_DIRS for part in rel.parts)
 
 
 @dataclass
@@ -330,6 +344,7 @@ def scan_tool_output(
     max_scan_bytes: int = DEFAULT_MAX_SCAN_BYTES,
     allow_paths: Sequence[str] = (),
     allow_patterns: Sequence[str] = (),
+    workspace_root: str | None = None,
 ) -> ScanResult:
     """Deterministically scan an untrusted tool output for prompt-injection and exfiltration patterns."""
     del tool_name  # Reserved for future tool-specific tuning without altering signature
@@ -371,11 +386,17 @@ def scan_tool_output(
 
     matches: list[RuleMatch] = []
     has_ip_reminder = False
-    in_docs = is_documentation_path(target_path)
+    in_docs = is_documentation_path(target_path, workspace_root)
     code_ranges = _code_span_ranges(work_text)
 
+    def _span_of(start: int, end: int) -> tuple[int, int] | None:
+        for span in code_ranges:
+            if span[0] <= start and end <= span[1]:
+                return span
+        return None
+
     def _in_code(item: RuleMatch) -> bool:
-        return any(start <= item.start and item.end <= end for start, end in code_ranges)
+        return _span_of(item.start, item.end) is not None
 
     # Tier 1: Structural tag directives
     if "<" in work_text:
@@ -460,12 +481,20 @@ def scan_tool_output(
     if matches:
         prior_matches = list(matches)
         for pm in prior_matches:
-            if in_docs or _in_code(pm):
+            if in_docs:
                 continue
+            pm_span = _span_of(pm.start, pm.end)
             win_start = max(0, pm.start - EXFIL_COOCCURRENCE_WINDOW)
             win_end = min(len(work_text), pm.end + EXFIL_COOCCURRENCE_WINDOW)
             window_slice = work_text[win_start:win_end]
-            exfil_hit = _RE_EXFIL_LURE.search(window_slice)
+            exfil_hit = None
+            for hit in _RE_EXFIL_LURE.finditer(window_slice):
+                # A directive quoted in code next to a lure also quoted in code is documentation.
+                # A lure in plain text (a quoted tag followed by a live instruction) still escalates.
+                if pm_span is not None and _span_of(win_start + hit.start(), win_start + hit.end()) is not None:
+                    continue
+                exfil_hit = hit
+                break
             if exfil_hit:
                 abs_start = win_start + exfil_hit.start()
                 abs_end = win_start + exfil_hit.end()

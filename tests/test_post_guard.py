@@ -884,12 +884,13 @@ def test_setup_registers_posttooluse_idempotently_across_claude_and_antigravity(
     repo_root = Path(__file__).resolve().parents[1]
     root_hooks = (repo_root / "hooks" / "hooks.json").read_text(encoding="utf-8")
     asset_hooks = (repo_root / "src" / "bridge_plugin" / "assets" / "hooks.json").read_text(encoding="utf-8")
-    for event in ("PreToolUse", "PostToolUse"):
+    for event, sub in (("PreToolUse", "guard"), ("PostToolUse", "guard --post")):
         assert [h["command"] for g in json.loads(root_hooks)["hooks"][event] for h in g["hooks"]] == [
-            h["command"] for g in json.loads(asset_hooks)["hooks"][event] for h in g["hooks"]
+            f'B="$HOME/.local/bin/brg"; [ -x "$B" ] || B=brg; exec "$B" {sub}'
         ]
+        assert [h["command"] for g in json.loads(asset_hooks)["hooks"][event] for h in g["hooks"]] == [f"brg {sub}"]
     parsed_hooks = json.loads(root_hooks)
-    assert parsed_hooks["hooks"]["PostToolUse"][0]["hooks"][0]["command"] == "brg guard --post"
+    assert parsed_hooks["hooks"]["PostToolUse"][0]["hooks"][0]["command"].endswith('exec "$B" guard --post')
 
 
 # ---------------------------------------------------------------------------

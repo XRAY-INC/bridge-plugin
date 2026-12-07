@@ -59,7 +59,8 @@ def handle_version(
     """Print the plugin version and the server's, and warn when they don't fit together."""
     del args
     plugin = {"name": "bridge-plugin", "version": __version__}
-    resp = client.request("GET", "/api/v1/version", require_auth=False, allow_unbound=True)
+    # Public endpoint: no key, org id or folder data is sent, so it is safe from LOCAL folders too.
+    resp = client.request("GET", "/api/v1/version", require_auth=False, allow_unbound=True, anonymous=True)
     if not resp.ok:
         payload = {
             "ok": False,
@@ -95,4 +96,4 @@ def handle_version(
         *[f"Warning: {w}" for w in warnings],
     ]
     emit_output(payload, lines, force_json=force_json, stdout_stream=stdout_stream)
-    return EXIT_OK
+    return EXIT_OK if compatible else EXIT_ERROR

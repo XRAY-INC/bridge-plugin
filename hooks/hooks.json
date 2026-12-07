@@ -19,8 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "brg guard",
-            "timeout": 10
+            "command": "B=\"$HOME/.local/bin/brg\"; [ -x \"$B\" ] || B=brg; exec \"$B\" guard",
+            "timeout": 30
           }
         ]
       }
@@ -31,7 +31,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "brg guard --post",
+            "command": "B=\"$HOME/.local/bin/brg\"; [ -x \"$B\" ] || B=brg; exec \"$B\" guard --post",
             "timeout": 10
           }
         ]
