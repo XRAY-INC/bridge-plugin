@@ -1227,7 +1227,8 @@ def _ensure_pretooluse_guard_hook(
                 "hooks": [{"type": "command", "command": guard_cmd, "timeout": GUARD_HOOK_TIMEOUT_SECONDS}],
             }
         )
-    hooks_section["PreToolUse"] = pre_list
+    if include_guard or pre_list:
+        hooks_section["PreToolUse"] = pre_list
 
     if statusbar_cmd:
         ups_list = hooks_section.get("UserPromptSubmit")
