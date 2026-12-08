@@ -120,7 +120,9 @@ MCP_PROMPTS: list[dict[str, Any]] = [
 ]
 
 # ---------------------------------------------------------------------------
-# 3. Eight Consolidated Action Tools (< 1300 total schema tokens; every field a handler reads is declared)
+# 3. Eight Consolidated Action Tools (< 1300 total schema tokens; every field a handler reads is declared,
+#    old names are listed as deprecated in the descriptions, and only `action` defaults are spelled out
+#    where the default writes: the handlers apply the rest)
 # ---------------------------------------------------------------------------
 
 _S: dict[str, Any] = {"type": "string"}
@@ -139,7 +141,7 @@ def _tool(name: str, description: str, props: dict[str, Any], **extra: Any) -> d
 MCP_TOOLS: list[dict[str, Any]] = [
     _tool(
         "bridge_context",
-        "Read/update Bridge status, branch, claims, user, scratchpad.",
+        "Read/update status, branch, claims, user, scratchpad.",
         {
             "user": _S,
             "email": _S,
@@ -153,20 +155,20 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "bridge_context_pull",
-        "Pull 7d org context: tasks, decisions, leases, seams, briefs, corrections.",
-        {"days": {"type": "integer", "default": 7}, "team": _S, "repo": _S},
+        "Pull 7d org context: tasks, decisions, leases, seams, briefs.",
+        {"days": _I, "team": _S, "repo": _S},
     ),
     _tool(
         "bridge_brief_latest",
-        "Fetch ORG/TEAM Morning Briefs and 72h corrections.",
+        "ORG/TEAM Morning Briefs and 72h corrections.",
         {"team": _S, "kind": {"type": "string", "enum": ["DAILY_BRIEF", "ACCOMPLISHMENT_DIGEST", "TEAM_ROLLUP"]}},
     ),
     _tool(
         "bridge_seam",
-        "Log, edit, retract, or list seams (list is org-wide unless repo is set).",
+        "Log/edit/retract/list seams (list is org-wide unless repo set).",
         {
             "action": {"type": "string", "enum": ["log", "edit", "retract", "list"], "default": "log"},
-            "tag": {"type": "string", "enum": ["win", "decision", "friction", "handoff"], "default": "win"},
+            "tag": {"type": "string", "enum": ["win", "decision", "friction", "handoff"]},
             "summary": _S,
             "seam_id": _S,
             "task_id": _S,
@@ -186,9 +188,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "bridge_decide",
-        "List, propose, edit, annotate, score, resolve, or check 1-Click Decisions.",
+        "List/propose/edit/annotate/score/resolve/check 1-Click Decisions.",
         {
-            "action": {"type": "string", "enum": ["list", "propose", "edit", "annotate", "score", "resolve", "status"], "default": "list"},
+            "action": {"type": "string", "enum": ["list", "propose", "edit", "annotate", "score", "resolve", "status"]},
             "decision_id": _S,
             "title": _S,
             "context": _S,
@@ -222,7 +224,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
         "bridge_scope",
         "Claim/release/list leases; freeze/savepoint/undo files.",
         {
-            "action": {"type": "string", "enum": ["claim", "release", "list", "freeze", "unfreeze", "savepoint", "undo"], "default": "list"},
+            "action": {"type": "string", "enum": ["claim", "release", "list", "freeze", "unfreeze", "savepoint", "undo"]},
             "globs": {"type": "array", "items": _S},
             "ttl": _S,
             "reason": _S,
@@ -235,9 +237,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "bridge_job",
-        "List, dispatch, claim, complete, or compile agent jobs.",
+        "List/dispatch/claim/complete/compile agent jobs.",
         {
-            "action": {"type": "string", "enum": ["list", "dispatch", "claim", "complete", "capsule"], "default": "list"},
+            "action": {"type": "string", "enum": ["list", "dispatch", "claim", "complete", "capsule"]},
             "job_id": _S,
             "task_id": _S,
             "status": _S,
@@ -260,16 +262,39 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "bridge_fact",
-        "Ingest <=280-char verification fact for task reconciliation.",
+        "Ingest a <=280-char verification fact for a task.",
         {
             "statement": _S,
             "task_id": _S,
-            "kind": {"type": "string", "enum": ["OUTCOME", "DECISION", "COMMITMENT", "BLOCKER", "ACCOMPLISHMENT"], "default": "OUTCOME"},
-            "confidence": {"type": "integer", "minimum": 1, "maximum": 100, "default": 90},
+            "kind": {"type": "string", "enum": ["OUTCOME", "DECISION", "COMMITMENT", "BLOCKER", "ACCOMPLISHMENT"]},
+            "confidence": {"type": "integer", "minimum": 1, "maximum": 100},
         },
         required=["statement"],
     ),
 ]
+
+# Old argument names, still accepted and read by the handlers below, and named as deprecated in
+# each tool's description (declaring them as properties would break the schema token budget).
+# `agency` (old name of `internal`) works on every tool and is named once, on bridge_context.
+_ALIASES: dict[str, tuple[str, ...]] = {
+    "bridge_context_pull": ("repository",),
+    "bridge_seam": ("at", "createdAt", "occurred_at"),
+    "bridge_decide": ("advisory", "recipients", "flows", "append_additional_info"),
+    "bridge_job": ("prompt", "title"),
+}
+_COMMON_ALIASES: tuple[str, ...] = ("agency",)
+
+
+for _t in MCP_TOOLS:
+    if _t["name"] in _ALIASES:
+        _t["description"] += " Deprecated: " + ", ".join(_ALIASES[_t["name"]]) + "."
+    elif _t["name"] == "bridge_context":
+        _t["description"] += " Deprecated: agency (any tool)."
+
+_TOOL_ARGS: dict[str, frozenset[str]] = {
+    t["name"]: frozenset(t["inputSchema"]["properties"]) | frozenset(_ALIASES.get(t["name"], ())) | frozenset(_COMMON_ALIASES)
+    for t in MCP_TOOLS
+}
 
 _TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
     t["name"]: tuple(t["inputSchema"]["properties"]["action"]["enum"])
@@ -583,7 +608,21 @@ def call_mcp_tool_handler(
 ) -> dict[str, Any]:
     """Execute one of the 8 consolidated MCP tools and return an MCP CallToolResult dict."""
     args_dict = dict(arguments or {})
-    if args_dict.get("internal"):
+    known_args = _TOOL_ARGS.get(name)
+    unknown = sorted(k for k in args_dict if known_args is not None and k not in known_args)
+    if unknown:
+        # An undeclared key used to be dropped without a word, so a typo or an old name the
+        # handler no longer reads silently did nothing.
+        return _tool_error(
+            {
+                "ok": False,
+                "error": "UNKNOWN_ARGUMENT",
+                "arguments": unknown,
+                "message": f"{name} does not take {', '.join(unknown)}.",
+            },
+            config,
+        )
+    if args_dict.get("internal") or args_dict.get("agency"):
         config = config.for_agency()
         client = BridgeClient(config, agent_id=client.agent_id, transport=client._transport, env=config.env)
     buf = _StringBuffer()
@@ -655,14 +694,16 @@ def call_mcp_tool_handler(
         if args_dict.get("user"):
             from dataclasses import replace as dc_replace
 
-            from .commands.auth import _fetch_server_roster_if_needed
+            from .commands.auth import fetch_server_roster
             from .config import resolve_user_identity
 
             raw_user = str(args_dict["user"]).strip()
             roster = dict(config.team_roster)
             if "@" not in raw_user and raw_user.lower() not in roster:
-                # A cached roster can be stale: ask the server before falling back to emailDomain.
-                roster = _fetch_server_roster_if_needed(config, client, force=True)
+                # Not in the local roster (which may be a hand-written teamRoster): ask the
+                # server for the org's roster, as tasks --assignee does, before the emailDomain
+                # guess.
+                roster = {**fetch_server_roster(config, client), **roster}
             resolved_u = resolve_user_identity(raw_user, roster=roster, email_domain=config.email_domain)
             if not resolved_u["email"]:
                 # Seams are credited by email: keeping the old email under the new name would
@@ -700,7 +741,7 @@ def call_mcp_tool_handler(
             )
             code = handle_seam_list(ns, config, client, force_json=True, stdout_stream=buf)
         elif action == "edit":
-            raw_edit_ts = args_dict.get("created_at")
+            raw_edit_ts = _created_at(args_dict)
             ns = argparse.Namespace(
                 seam_id=args_dict.get("seam_id") or "last",
                 summary=args_dict.get("summary"),
@@ -717,7 +758,7 @@ def call_mcp_tool_handler(
             ns = argparse.Namespace(seam_id=args_dict.get("seam_id") or "last")
             code = handle_seam_retract(ns, config, client, force_json=True, stdout_stream=buf)
         else:
-            raw_log_ts = args_dict.get("created_at")
+            raw_log_ts = _created_at(args_dict)
             ns = argparse.Namespace(
                 tag=args_dict.get("tag") or "win",
                 summary=args_dict.get("summary") or "",
@@ -744,11 +785,11 @@ def call_mcp_tool_handler(
                 urgency=args_dict.get("urgency") or "STANDARD",
                 options=args_dict.get("options"),
                 criteria=args_dict.get("criteria"),
-                to=args_dict.get("to"),
-                mode=args_dict.get("mode") or "BLOCKING",
-                advisory=False,
+                to=args_dict.get("to") or args_dict.get("recipients"),
+                mode=args_dict.get("mode") or ("ADVISORY" if args_dict.get("advisory") else "BLOCKING"),
+                advisory=bool(args_dict.get("advisory", False)) and not args_dict.get("mode"),
                 scores=args_dict.get("scores"),
-                flow=args_dict.get("flow"),
+                flow=args_dict.get("flow") or args_dict.get("flows"),
                 confidence=args_dict.get("confidence"),
                 confidence_reason=args_dict.get("confidence_reason"),
                 caveats=args_dict.get("caveats"),
@@ -771,7 +812,7 @@ def call_mcp_tool_handler(
                 caveats=args_dict.get("caveats"),
                 append_caveats=bool(args_dict.get("append_caveats", False)),
                 additional_info=args_dict.get("additional_info"),
-                append_info=bool(args_dict.get("append_info", False)),
+                append_info=bool(args_dict.get("append_info", args_dict.get("append_additional_info", False))),
             )
             code = handle_decide_edit(ns, config, client, force_json=True, stdout_stream=buf)
         elif action == "annotate":
@@ -891,7 +932,12 @@ def call_mcp_tool_handler(
         if action == "dispatch":
             ns = argparse.Namespace(
                 task_id=args_dict.get("task_id") or args_dict.get("job_id"),
-                goal=args_dict.get("goal") or args_dict.get("notes"),
+                goal=(
+                    args_dict.get("goal")
+                    or args_dict.get("prompt")
+                    or args_dict.get("notes")
+                    or args_dict.get("title")
+                ),
                 capsule=args_dict.get("capsule_id"),
                 frozen_globs=args_dict.get("globs") or "prisma/migrations/**",
                 verify_cmd=args_dict.get("verify_cmd") or "npm test",
@@ -963,6 +1009,14 @@ def call_mcp_tool_handler(
     }
 
 
+def _created_at(args_dict: Mapping[str, Any]) -> Any:
+    """`created_at`, or one of its deprecated names (`at`, `createdAt`, `occurred_at`)."""
+    for key in ("created_at", "at", "createdAt", "occurred_at"):
+        if args_dict.get(key):
+            return args_dict[key]
+    return None
+
+
 def _stamp_binding(result_data: dict[str, Any], config: BridgeConfig) -> None:
     """Say which org, config file and server a tool call used (it can differ per call)."""
     result_data.setdefault("organizationId", config.organization_id)
@@ -985,7 +1039,8 @@ class McpSession:
 
     The folder for a call is, in order: the tool's `cwd` argument, the server's `--cwd`, the
     CLAUDE_PROJECT_DIR the harness sets, then the process's working folder. The tool's `org`
-    argument overrides the folder's org. Because the config is read again on every call, a
+    argument may only name the folder's bound org or its agency org, and `cwd` must stay
+    inside the base folder. Because the config is read again on every call, a
     `brg init` or a teammate switch (`bridge_context {user}`) made after startup applies to the
     next call, and each result says which organizationId and configPath it used.
     (MCP roots are not used: this server does not request or track them.)
@@ -1020,13 +1075,25 @@ class McpSession:
 
     @classmethod
     def from_config(cls, config: BridgeConfig, client: BridgeClient | None = None) -> "McpSession":
-        """A session for a caller that resolved its config up front (tests, embedding)."""
+        """A session for a caller that resolved its config up front (tests, embedding).
+
+        The org, URL, repository, agency org, a flag-given user and the internal (agency) target
+        are carried as explicit fields, so the session does not quietly fall back to whatever the
+        folder or saved login says. The org and agency org are carried only for a work-bound
+        config: either one would bind the folder, and a LOCAL config must stay LOCAL.
+        """
         return cls(
             cwd=config.workspace_root,
             env=config.env,
+            explicit_url=config.api_url or None,
             explicit_api_key=config.api_key if config.auth_source == "flag" else None,
+            explicit_org=config.organization_id if config.work_bound else None,
+            explicit_agency_org=config.agency_organization_id if config.work_bound else None,
+            explicit_repo=config.repository,
+            explicit_user=(config.user_email or config.user_alias) if config.user_source == "flag" else None,
             transport=client._transport if client is not None else None,
             agent_id=client.agent_id if client is not None else None,
+            internal=bool(config.is_internal_target),
         )
 
     def base_cwd(self) -> Path:
@@ -1045,22 +1112,49 @@ class McpSession:
         if raw_cwd:
             candidate = Path(raw_cwd).expanduser()
             work_dir = (candidate if candidate.is_absolute() else base / candidate).resolve()
+            # Privacy: a tool call may only pick a folder inside the server's own base folder.
+            # The check runs on the resolved path, so a symlink cannot point outside it.
+            if not work_dir.is_relative_to(base.resolve()):
+                raise McpArgumentError(
+                    {
+                        "ok": False,
+                        "error": "CWD_NOT_ALLOWED",
+                        "cwd": raw_cwd,
+                        "message": f"cwd must be inside this session's folder ({base}).",
+                    }
+                )
             if not work_dir.is_dir():
                 raise McpArgumentError(
                     {"ok": False, "error": "CWD_NOT_FOUND", "cwd": raw_cwd, "message": f"No folder at '{work_dir}'."}
                 )
-        raw_org = str(args.get("org") or "").strip() or None
         cfg = resolve_config(
             cwd=work_dir,
             env=self.env,
-            explicit_org=raw_org or self.explicit_org,
+            explicit_org=self.explicit_org,
             explicit_agency_org=self.explicit_agency_org,
             explicit_url=self.explicit_url,
             explicit_repo=self.explicit_repo,
             explicit_api_key=self.explicit_api_key,
             explicit_user=self.explicit_user,
         )
-        if self.internal:
+        # Privacy: the per-call `org` only picks between the folder's own org and its agency org.
+        # It never binds a LOCAL folder and never pulls another org's saved key.
+        raw_org = str(args.get("org") or "").strip()
+        if raw_org:
+            if cfg.work_bound and raw_org == (cfg.organization_id or ""):
+                pass
+            elif cfg.work_bound and raw_org == (cfg.agency_organization_id or ""):
+                cfg = cfg.for_agency()
+            else:
+                raise McpArgumentError(
+                    {
+                        "ok": False,
+                        "error": "ORG_NOT_ALLOWED",
+                        "org": raw_org,
+                        "message": "org must be this folder's bound org or its agency org.",
+                    }
+                )
+        if self.internal and not cfg.is_internal_target:
             cfg = cfg.for_agency()
         agent_id = self.agent_id or detect_runtime_context(
             cwd=cfg.workspace_root, env=cfg.env, api_key=cfg.api_key

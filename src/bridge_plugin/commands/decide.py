@@ -153,24 +153,44 @@ def _parse_scores_input(raw_scores: str | list[Any] | None) -> list[dict[str, An
     return scores
 
 
-def _mermaid_id(raw: Any, fallback: str) -> str:
-    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", str(raw or "").strip())
-    return cleaned or fallback
+_MERMAID_ENTITIES = {'"': "#quot;", "|": "#124;", "[": "#91;", "]": "#93;"}
 
 
 def _mermaid_label(raw: Any) -> str:
-    return str(raw or "").replace('"', "'").replace("\n", " ").strip()
+    """A label safe inside Mermaid quotes: quote, pipe and brackets become entity codes."""
+    text = " ".join(str(raw or "").split())
+    return "".join(_MERMAID_ENTITIES.get(ch, ch) for ch in text)
+
+
+class _MermaidIds:
+    """Maps user ids to Mermaid ids: `n_` prefix (so `end` and other keywords are safe), and a
+    numeric suffix when two different ids clean to the same text (`a-b` and `a_b`)."""
+
+    def __init__(self) -> None:
+        self.by_raw: dict[str, str] = {}
+        self.used: set[str] = set()
+
+    def get(self, raw: Any) -> str:
+        key = str(raw)
+        if key in self.by_raw:
+            return self.by_raw[key]
+        base = "n_" + (re.sub(r"[^A-Za-z0-9_]", "_", key.strip()) or "node")
+        node_id, n = base, 2
+        while node_id in self.used:
+            node_id, n = f"{base}_{n}", n + 1
+        self.used.add(node_id)
+        self.by_raw[key] = node_id
+        return node_id
 
 
 def _nodes_edges_to_mermaid(nodes: list[Any], edges: list[Any]) -> str:
     lines = ["flowchart LR"]
-    ids: dict[str, str] = {}
+    ids = _MermaidIds()
     for idx, node in enumerate(nodes):
         if not isinstance(node, dict):
             continue
         raw_id = node.get("id") or f"n{idx + 1}"
-        node_id = _mermaid_id(raw_id, f"n{idx + 1}")
-        ids[str(raw_id)] = node_id
+        node_id = ids.get(raw_id)
         label = _mermaid_label(node.get("label") or raw_id)
         lines.append(f'  {node_id}["{label}"]')
     for edge in edges:
@@ -180,10 +200,9 @@ def _nodes_edges_to_mermaid(nodes: list[Any], edges: list[Any]) -> str:
         dst = edge.get("to") or edge.get("target")
         if not src or not dst:
             continue
-        a = ids.get(str(src)) or _mermaid_id(src, "a")
-        b = ids.get(str(dst)) or _mermaid_id(dst, "b")
+        a, b = ids.get(src), ids.get(dst)
         label = _mermaid_label(edge.get("label"))
-        lines.append(f"  {a} -->|{label}| {b}" if label else f"  {a} --> {b}")
+        lines.append(f'  {a} -->|"{label}"| {b}' if label else f"  {a} --> {b}")
     return "\n".join(lines)
 
 

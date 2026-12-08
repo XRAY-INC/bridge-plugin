@@ -114,19 +114,20 @@ _REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 _RE_WHITESPACE = re.compile(r"\s+")
 
-# Documentation context (audit CLI-24): the guard's own docs, the README and Bridge's
-# /changelog name the tags it scans for next to words like `.env`. A directive that sits
-# inside a code fence, an inline code span or <code>/<pre>, or in a documentation file,
-# is a mention, not an instruction: it still warns, but it is never CRITICAL by co-occurrence.
+# Documentation context (audit CLI-24): the guard's own docs and READMEs name the tags it
+# scans for next to words like `.env` as separate inline-code mentions. A directive and exfil
+# lure sitting in *separate* short single-line inline code spans (`...` or <code>...</code>)
+# stay WARN (`documentation_mention`); multi-line code fences, <pre> blocks, raw .md/.txt prose,
+# or a single span containing both still escalate to CRITICAL.
 _RE_CODE_SPANS = re.compile(
-    r"(?P<fence>```|~~~)[\s\S]*?(?P=fence)|`[^`\n]+`|<code\b[^>]*>[\s\S]*?</code\s*>|<pre\b[^>]*>[\s\S]*?</pre\s*>",
+    r"(?<!`)`[^`\n]{1,120}`(?!`)|<code\b[^>]*>(?:(?!</code\b)[^\n]){1,120}</code\s*>",
     re.IGNORECASE,
 )
 DOCUMENTATION_SUFFIXES: tuple[str, ...] = (".md", ".mdx", ".markdown", ".rst", ".adoc", ".txt")
 
 
 def _code_span_ranges(text: str) -> list[tuple[int, int]]:
-    if "`" not in text and "~~~" not in text and "<code" not in text.lower() and "<pre" not in text.lower():
+    if "`" not in text and "<code" not in text.lower():
         return []
     return [(m.start(), m.end()) for m in _RE_CODE_SPANS.finditer(text)]
 
@@ -481,17 +482,17 @@ def scan_tool_output(
     if matches:
         prior_matches = list(matches)
         for pm in prior_matches:
-            if in_docs:
-                continue
             pm_span = _span_of(pm.start, pm.end)
             win_start = max(0, pm.start - EXFIL_COOCCURRENCE_WINDOW)
             win_end = min(len(work_text), pm.end + EXFIL_COOCCURRENCE_WINDOW)
             window_slice = work_text[win_start:win_end]
             exfil_hit = None
             for hit in _RE_EXFIL_LURE.finditer(window_slice):
-                # A directive quoted in code next to a lure also quoted in code is documentation.
-                # A lure in plain text (a quoted tag followed by a live instruction) still escalates.
-                if pm_span is not None and _span_of(win_start + hit.start(), win_start + hit.end()) is not None:
+                # A directive quoted in its own inline code span next to a lure quoted in a
+                # separate inline code span is documentation. Same-span, multi-line fences, <pre>,
+                # or plain-text lures still escalate to CRITICAL.
+                hit_span = _span_of(win_start + hit.start(), win_start + hit.end())
+                if pm_span is not None and hit_span is not None and pm_span != hit_span:
                     continue
                 exfil_hit = hit
                 break

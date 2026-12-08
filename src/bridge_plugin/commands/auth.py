@@ -331,19 +331,33 @@ def _fetch_server_roster_if_needed(
     roster_map = dict(config.team_roster)
     if (roster_map and not force) or client is None or not config.is_authenticated:
         return roster_map
+    # Merge: the server knows newer teammates; cached entries it no longer lists stay usable.
+    return {**roster_map, **fetch_server_roster(config, client)}
+
+
+def fetch_server_roster(
+    config: BridgeConfig,
+    client: BridgeClient | None,
+) -> dict[str, dict[str, str]]:
+    """The org's roster from /api/v1/fleet/context (with membershipIds), cached in .bridge/roster.json.
+
+    Always asks the server: callers use it when a name is missing from the local roster, which
+    may be a hand-written `teamRoster` in bridge.json rather than the org's real one.
+    """
+    if client is None or not config.is_authenticated:
+        return {}
     params: dict[str, Any] = {"days": 7}
     if config.organization_id:
         params["organizationId"] = config.organization_id
     resp = client.request("GET", "/api/v1/fleet/context", params=params, require_auth=False)
-    if resp.ok and isinstance(resp.data, dict):
-        raw_roster = resp.data.get("teamRoster") or []
-        if raw_roster:
-            roster_map = {**roster_map, **normalize_team_roster(raw_roster)}
-            try:
-                save_cached_roster(config.workspace_root, raw_roster)
-            except Exception:
-                pass
-    return roster_map
+    raw_roster = resp.data.get("teamRoster") if resp.ok and isinstance(resp.data, dict) else None
+    if not raw_roster:
+        return {}
+    try:
+        save_cached_roster(config.workspace_root, raw_roster)
+    except Exception:
+        pass
+    return normalize_team_roster(raw_roster)
 
 
 # Verbs people type after `brg user` as if it had subcommands. Unlike RESERVED_USER_WORDS they
@@ -554,7 +568,7 @@ def handle_user(
             user_name=resolved["name"],
             user_alias=resolved["alias"],
         )
-        scope_label = "session (.bridge/session_user.json)"
+        scope_label = f"session ({saved_path})"
     else:
         saved_path = save_user_identity_credentials(
             user_email=resolved["email"],
@@ -1333,7 +1347,8 @@ def _ensure_pretooluse_guard_hook(
                 "hooks": [{"type": "command", "command": guard_cmd, "timeout": GUARD_HOOK_TIMEOUT_SECONDS}],
             }
         )
-    hooks_section["PreToolUse"] = pre_list
+    if include_guard or pre_list:
+        hooks_section["PreToolUse"] = pre_list
 
     if statusbar_cmd:
         ups_list = hooks_section.get("UserPromptSubmit")

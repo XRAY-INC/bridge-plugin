@@ -128,11 +128,13 @@ def git_repo(path: Path) -> None:
 
 
 def test_cli1_mcp_tool_cwd_argument_switches_the_bound_org(tmp_path: Path) -> None:
-    folder_a, folder_b = tmp_path / "a", tmp_path / "b"
-    bind(folder_a, "org_a", repository="acme/a")
+    # `cwd` may only pick a folder inside the session's base folder (review follow-up 1).
+    base = tmp_path / "base"
+    bind(base, "org_a", repository="acme/a")
+    folder_b = base / "b"
     cfg_b = bind(folder_b, "org_b", repository="acme/b")
     rec = Recorder(lambda c: (200, {"ok": True, "decisions": []}))
-    session = McpSession(cwd=folder_a, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
+    session = McpSession(cwd=base, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
 
     data = tool_call(session, "bridge_decide", {"action": "list", "cwd": str(folder_b)})
 
@@ -140,17 +142,23 @@ def test_cli1_mcp_tool_cwd_argument_switches_the_bound_org(tmp_path: Path) -> No
     assert data["organizationId"] == "org_b"
     assert Path(data["configPath"]).resolve() == cfg_b.resolve()
 
+    relative = tool_call(session, "bridge_decide", {"action": "list", "cwd": "b"})
+    assert relative["organizationId"] == "org_b"
 
-def test_cli1_mcp_org_argument_overrides_the_folder(tmp_path: Path) -> None:
+
+def test_cli1_mcp_org_argument_picks_the_folders_org_or_its_agency_org(tmp_path: Path) -> None:
     folder_a = tmp_path / "a"
-    bind(folder_a, "org_a", repository="acme/a")
+    bind(folder_a, "org_a", repository="acme/a", agencyOrganizationId="org_agency")
     rec = Recorder(lambda c: (200, {"ok": True, "decisions": []}))
     session = McpSession(cwd=folder_a, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
 
-    data = tool_call(session, "bridge_decide", {"action": "list", "org": "org_override"})
+    own = tool_call(session, "bridge_decide", {"action": "list", "org": "org_a"})
+    assert own["organizationId"] == "org_a"
+    assert rec.calls[-1]["headers"].get("x-organization-id") == "org_a"
 
-    assert rec.calls[-1]["headers"].get("x-organization-id") == "org_override"
-    assert data["organizationId"] == "org_override"
+    agency = tool_call(session, "bridge_decide", {"action": "list", "org": "org_agency"})
+    assert agency["organizationId"] == "org_agency"
+    assert rec.calls[-1]["headers"].get("x-organization-id") == "org_agency"
 
 
 def test_cli1_mcp_falls_back_to_claude_project_dir(tmp_path: Path) -> None:
@@ -421,7 +429,7 @@ def test_cli6_pipe_flow_becomes_title_and_mermaid_source(tmp_path: Path) -> None
     src = flows[0]["mermaidSource"]
     assert src.startswith("flowchart")
     assert "Release Gate" in src and "Production Cutover" in src
-    assert "n1 --> n2" in src
+    assert "n_n1 --> n_n2" in src
 
 
 def test_cli6_json_nodes_and_edges_become_mermaid(tmp_path: Path) -> None:
@@ -436,7 +444,7 @@ def test_cli6_json_nodes_and_edges_become_mermaid(tmp_path: Path) -> None:
     )
     body = _propose_flow(tmp_path, flow)
     assert body["flows"][0]["title"] == "Data path"
-    assert "a -->|writes| b" in body["flows"][0]["mermaidSource"]
+    assert 'n_a -->|"writes"| n_b' in body["flows"][0]["mermaidSource"]
 
 
 def test_cli6_json_mermaid_flow_passes_through(tmp_path: Path) -> None:
@@ -889,3 +897,540 @@ def test_cli40_unknown_action_is_an_error(tmp_path: Path) -> None:
         assert data["_isError"] is True, tool
         assert data["error"] == "UNKNOWN_ACTION", tool
     assert rec.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Review follow-ups for audit PR 13
+# ---------------------------------------------------------------------------
+
+
+# 1. Privacy: the per-call `org` and `cwd` cannot get past the LOCAL firewall.
+
+
+def test_followup1_mcp_org_argument_cannot_reach_another_orgs_key(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    write_creds(
+        tmp_path,
+        workspaces={"org_a": {"apiKey": make_key("org_a")}, "org_b": {"apiKey": make_key("org_b")}},
+    )
+    rec = Recorder(lambda c: (200, {"ok": True, "decisions": [], "seam": {"id": "s1"}}))
+    session = McpSession(cwd=folder, env=base_env(tmp_path), transport=rec)
+
+    for name, arguments in (
+        ("bridge_decide", {"action": "list", "org": "org_b"}),
+        ("bridge_seam", {"action": "log", "summary": "Leak", "org": "org_b"}),
+    ):
+        data = tool_call(session, name, arguments)
+        assert data["_isError"] is True, name
+        assert data["error"] == "ORG_NOT_ALLOWED", name
+    assert rec.calls == []
+
+
+def test_followup1_mcp_org_argument_does_not_bind_a_local_folder(tmp_path: Path) -> None:
+    folder = tmp_path / "personal"
+    folder.mkdir()
+    write_creds(tmp_path, apiKey=make_key("org_saved"), organizationId="org_saved")
+    rec = Recorder()
+    session = McpSession(cwd=folder, env=base_env(tmp_path), transport=rec)
+
+    data = tool_call(session, "bridge_seam", {"action": "log", "summary": "Private", "org": "org_saved"})
+
+    assert data["error"] == "ORG_NOT_ALLOWED"
+    assert rec.calls == []
+
+
+def test_followup1_local_folder_writes_stay_refused_with_internal_or_agency(tmp_path: Path) -> None:
+    folder = tmp_path / "personal"
+    folder.mkdir()
+    write_creds(tmp_path, apiKey=make_key("org_saved"), organizationId="org_saved")
+    rec = Recorder()
+    env = base_env(tmp_path, BRIDGE_AGENCY_ORG_ID="org_agency")
+    session = McpSession(cwd=folder, env=env, transport=rec)
+
+    for flag in ("internal", "agency"):
+        data = tool_call(session, "bridge_seam", {"action": "log", "summary": "Private", flag: True})
+        assert data["_isError"] is True, flag
+        assert data["error"] == "LOCAL_WORKSPACE_UNBOUND", flag
+    assert rec.calls == []
+
+
+def test_followup1_mcp_cwd_outside_the_base_folder_is_refused(tmp_path: Path) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "other"
+    bind(outside, "org_other", repository="acme/other")
+    rec = Recorder()
+    session = McpSession(cwd=base, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_other")), transport=rec)
+
+    for raw in (str(outside), "../other", str(tmp_path)):
+        data = tool_call(session, "bridge_decide", {"action": "list", "cwd": raw})
+        assert data["_isError"] is True, raw
+        assert data["error"] == "CWD_NOT_ALLOWED", raw
+    assert rec.calls == []
+
+
+def test_followup1_mcp_cwd_symlink_escape_is_refused(tmp_path: Path) -> None:
+    base = tmp_path / "base"
+    base.mkdir()
+    outside = tmp_path / "other"
+    bind(outside, "org_other", repository="acme/other")
+    (base / "link").symlink_to(outside, target_is_directory=True)
+    rec = Recorder()
+    session = McpSession(cwd=base, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_other")), transport=rec)
+
+    for raw in ("link", str(base / "link")):
+        data = tool_call(session, "bridge_seam", {"action": "log", "summary": "Escape", "cwd": raw})
+        assert data["error"] == "CWD_NOT_ALLOWED", raw
+    assert rec.calls == []
+
+
+def test_followup1_mcp_cwd_is_confined_to_claude_project_dir(tmp_path: Path) -> None:
+    project = tmp_path / "project"
+    bind(project, "org_project", repository="acme/project")
+    outside = tmp_path / "other"
+    bind(outside, "org_other", repository="acme/other")
+    rec = Recorder()
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_project"), CLAUDE_PROJECT_DIR=str(project))
+    session = McpSession(env=env, transport=rec)
+
+    data = tool_call(session, "bridge_decide", {"action": "list", "cwd": str(outside)})
+
+    assert data["error"] == "CWD_NOT_ALLOWED"
+    assert rec.calls == []
+
+
+# 2. is_block_error_code matches exact codes only.
+
+
+def test_followup2_block_codes_are_exact() -> None:
+    from bridge_plugin.client import is_block_error_code
+
+    assert is_block_error_code("LEASE_CONFLICT")
+    assert is_block_error_code("BLOCKED_ON_DECISION")
+    for code in ("LEASE_OPERATION_FAILED", "LEASE_RELEASE_FAILED", "FETCH_LEASES_FAILED", "SSRF_BLOCKED", "HTTP_409", "", None):
+        assert not is_block_error_code(code), code
+
+
+def test_followup2_server_500s_exit_1(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"))
+
+    for code_name in ("LEASE_OPERATION_FAILED", "SSRF_BLOCKED"):
+        rec = Recorder(lambda c, n=code_name: (500, {"ok": False, "error": n, "message": "boom"}))
+        code, _ = cli(["jobs", "claim", "job_1"], folder, env, rec)
+        assert code == EXIT_ERROR, code_name
+
+
+# 3. seam list --repo: exact owner/name goes to the server; a bare name pages.
+
+
+def test_followup3_seam_list_exact_repo_is_sent_to_the_server(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    rec = Recorder(lambda c: (200, {"ok": True, "seams": [{"id": "s1", "repository": "acme/web-app"}]}))
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"))
+
+    code, out = cli(["seam", "list", "--repo", "acme/web-app", "--limit", "5"], folder, env, rec)
+
+    assert code == EXIT_OK, out
+    assert len(rec.calls) == 1
+    assert rec.calls[0]["params"]["repository"] == "acme/web-app"
+    assert rec.calls[0]["params"]["limit"] == "5"
+    assert [s["id"] for s in json.loads(out)["seams"]] == ["s1"]
+
+
+def _seam_pages(pages: list[list[dict[str, Any]]], endless: bool = False) -> Recorder:
+    def route(call: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        idx = int(call["params"].get("cursor") or 0)
+        seams = pages[idx] if idx < len(pages) else []
+        more = endless or idx + 1 < len(pages)
+        return 200, {"ok": True, "seams": seams, **({"nextCursor": str(idx + 1)} if more else {})}
+
+    return Recorder(route)
+
+
+def test_followup3_seam_list_bare_repo_pages_until_limit_matches(tmp_path: Path) -> None:
+    from bridge_plugin.commands.seam import SEAM_LIST_SERVER_MAX
+
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    other = [{"id": f"o{i}", "repository": "acme/api"} for i in range(SEAM_LIST_SERVER_MAX)]
+    rec = _seam_pages(
+        [
+            other,
+            other[:50] + [{"id": "m1", "repository": "acme/web-app"}],
+            [{"id": "m2", "repository": "Other/Web-App"}, {"id": "m3", "repository": "web-app"}],
+            [{"id": "m4", "repository": "web-app"}],
+        ]
+    )
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"))
+
+    code, out = cli(["seam", "list", "--repo", "web-app", "--limit", "2"], folder, env, rec)
+
+    assert code == EXIT_OK, out
+    assert [s["id"] for s in json.loads(out)["seams"]] == ["m1", "m2"]
+    assert len(rec.calls) == 3
+    assert "repository" not in rec.calls[0]["params"]
+    assert rec.calls[1]["params"]["cursor"] == "1"
+
+
+def test_followup3_seam_list_bare_repo_stops_at_the_page_cap(tmp_path: Path) -> None:
+    from bridge_plugin.commands.seam import SEAM_LIST_MAX_PAGES, SEAM_LIST_SERVER_MAX
+
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    other = [{"id": f"o{i}", "repository": "acme/api"} for i in range(SEAM_LIST_SERVER_MAX)]
+    rec = _seam_pages([other], endless=True)
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"))
+
+    code, out = cli(["seam", "list", "--repo", "web-app"], folder, env, rec)
+
+    assert code == EXIT_OK, out
+    assert len(rec.calls) == SEAM_LIST_MAX_PAGES
+    data = json.loads(out)
+    assert data["seams"] == []
+    assert data["truncated"] is True
+
+
+# 4. bridge_seam {user} falls back to the server roster.
+
+
+def test_followup4_mcp_seam_user_not_in_the_local_roster_uses_the_server_roster(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web", teamRoster={"bob": "bob@acme.test"})
+
+    def route(call: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if call["path"] == "/api/v1/fleet/context":
+            return 200, {
+                "ok": True,
+                "teamRoster": [{"membershipId": "mem_a", "handle": "alice", "name": "Alice", "email": "alice.w@acme.test"}],
+            }
+        return 200, {"ok": True, "seam": {"id": "s1"}}
+
+    rec = Recorder(route)
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"), BRIDGE_USER_EMAIL="default@acme.test")
+    session = McpSession(cwd=folder, env=env, transport=rec)
+
+    data = tool_call(session, "bridge_seam", {"action": "log", "summary": "Paired", "user": "alice"})
+
+    assert data.get("error") is None, data
+    posts = [c for c in rec.calls if c["method"] == "POST"]
+    assert posts and posts[-1]["body"]["userEmail"] == "alice.w@acme.test"
+
+
+# 5. tasks create --assignee: local alias -> email -> server membershipId.
+
+
+def test_followup5_assignee_local_alias_maps_through_its_email(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web", teamRoster={"alice": "alice.smith@acme.test"})
+
+    def route(call: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if call["path"] == "/api/v1/fleet/context":
+            return 200, {
+                "ok": True,
+                "teamRoster": [{"membershipId": "mem_as", "handle": "asmith", "email": "alice.smith@acme.test"}],
+            }
+        return 200, {"ok": True, "task": {"id": "t1"}}
+
+    rec = Recorder(route)
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"))
+
+    code, out = cli(["tasks", "create", "Fix login", "--assignee", "alice"], folder, env, rec)
+
+    assert code == EXIT_OK, out
+    assert rec.calls[-1]["body"]["assigneeMembershipId"] == "mem_as"
+
+
+# 6. Old MCP argument names are accepted aliases; other undeclared keys are refused.
+
+
+def test_followup6_unknown_argument_is_refused(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    rec = Recorder()
+    session = McpSession(cwd=folder, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
+
+    data = tool_call(session, "bridge_seam", {"action": "log", "summary": "x", "sumary": "typo"})
+
+    assert data["_isError"] is True
+    assert data["error"] == "UNKNOWN_ARGUMENT"
+    assert data["arguments"] == ["sumary"]
+    assert rec.calls == []
+
+
+def test_followup6_aliases_are_named_as_deprecated_in_the_schema() -> None:
+    text = " ".join(t["description"] for t in MCP_TOOLS)
+    for alias in ("advisory", "agency", "append_additional_info", "recipients", "flows", "prompt", "createdAt", "occurred_at"):
+        assert alias in text, alias
+    assert "Deprecated" in text
+
+
+def test_followup6_advisory_and_recipients_and_flows_reach_the_proposal(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    rec = Recorder(lambda c: (200, {"ok": True, "decision": {"id": "d1"}}))
+    session = McpSession(cwd=folder, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
+
+    data = tool_call(
+        session,
+        "bridge_decide",
+        {
+            "action": "propose",
+            "title": "Pick a DB",
+            "context": "Two options",
+            "advisory": True,
+            "recipients": "lead@acme.test",
+            "flows": "a:Start|b:Finish",
+        },
+    )
+
+    assert data.get("error") is None, data
+    body = rec.calls[-1]["body"]
+    assert body["mode"] == "ADVISORY"
+    assert body["to"] == ["lead@acme.test"]
+    assert "n_a --> n_b" in body["flows"][0]["mermaidSource"]
+
+
+def test_followup6_append_additional_info_reaches_the_edit(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    rec = Recorder(lambda c: (200, {"ok": True, "decision": {"id": "d1"}}))
+    session = McpSession(cwd=folder, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
+
+    tool_call(
+        session,
+        "bridge_decide",
+        {"action": "edit", "decision_id": "d1", "additional_info": "More", "append_additional_info": True},
+    )
+
+    assert rec.calls[-1]["body"]["appendAdditionalInfo"] is True
+
+
+def test_followup6_agency_writes_to_the_agency_org(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web", agencyOrganizationId="org_agency")
+    rec = Recorder(lambda c: (200, {"ok": True, "seam": {"id": "s1"}}))
+    session = McpSession(cwd=folder, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
+
+    data = tool_call(session, "bridge_seam", {"action": "log", "summary": "Agency win", "agency": True})
+
+    assert data.get("error") is None, data
+    # Without agency the seam goes to org_a (and is mirrored to the agency); with it, only the agency.
+    assert rec.calls and all(c["method"] == "POST" for c in rec.calls)
+    assert [c["headers"].get("x-organization-id") for c in rec.calls] == ["org_agency"]
+
+
+def test_followup6_old_timestamp_names_and_dispatch_prompt(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    rec = Recorder(lambda c: (200, {"ok": True, "seam": {"id": "s1"}, "job": {"id": "j1"}}))
+    session = McpSession(cwd=folder, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
+
+    for key in ("at", "createdAt", "occurred_at"):
+        data = tool_call(session, "bridge_seam", {"action": "log", "summary": f"Backdated {key}", key: "2026-11-02"})
+        assert data.get("error") is None, (key, data)
+        assert rec.calls[-1]["body"]["createdAt"].startswith("2026-11-02"), key
+
+    for key in ("prompt", "title"):
+        tool_call(session, "bridge_job", {"action": "dispatch", "task_id": "t1", key: f"Do it via {key}"})
+        assert any(f"Do it via {key}" in json.dumps(c["body"]) for c in rec.calls), key
+
+
+# 7. The session identity file is never left where git would commit it.
+
+
+def test_followup7_session_identity_goes_to_the_git_dir_when_bridge_is_not_ignored(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    git_repo(repo)
+    bind(repo, "org_a", repository="acme/web")
+    (repo / ".gitignore").write_text("dist/\n", encoding="utf-8")
+
+    code, out = cli(["user", "carol@acme.test", "--session"], repo, base_env(tmp_path))
+
+    assert code == EXIT_OK, out
+    assert not (repo / ".bridge" / "session_user.json").exists()
+    saved = repo / ".git" / "bridge" / "session_user.json"
+    assert json.loads(saved.read_text(encoding="utf-8"))["userEmail"] == "carol@acme.test"
+    assert (repo / ".gitignore").read_text(encoding="utf-8") == "dist/\n"
+
+    from bridge_plugin.config import resolve_config
+
+    assert resolve_config(cwd=repo, env=base_env(tmp_path)).user_email == "carol@acme.test"
+
+
+def test_followup7_session_identity_stays_in_bridge_when_git_ignores_it(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    git_repo(repo)
+    bind(repo, "org_a", repository="acme/web")
+    (repo / ".gitignore").write_text(".bridge/\n", encoding="utf-8")
+
+    code, out = cli(["user", "carol@acme.test", "--session"], repo, base_env(tmp_path))
+
+    assert code == EXIT_OK, out
+    assert (repo / ".bridge" / "session_user.json").is_file()
+    assert not (repo / ".git" / "bridge" / "session_user.json").exists()
+
+
+def test_followup7_session_identity_in_a_non_git_folder_uses_bridge(tmp_path: Path) -> None:
+    folder = tmp_path / "plain"
+    bind(folder, "org_a", repository="acme/web")
+
+    code, out = cli(["user", "carol@acme.test", "--session"], folder, base_env(tmp_path))
+
+    assert code == EXIT_OK, out
+    assert (folder / ".bridge" / "session_user.json").is_file()
+    assert not (folder / ".gitignore").exists()
+
+
+def test_followup7_mcp_identity_switch_writes_to_the_git_dir(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    git_repo(repo)
+    bind(repo, "org_a", repository="acme/web", emailDomain="acme.test")
+    rec = Recorder()
+    session = McpSession(cwd=repo, env=base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a")), transport=rec)
+
+    tool_call(session, "bridge_context", {"user": "bob"})
+
+    assert not (repo / ".bridge" / "session_user.json").exists()
+    assert (repo / ".git" / "bridge" / "session_user.json").is_file()
+    assert not (repo / ".gitignore").exists()
+    assert tool_call(session, "bridge_context", {})["userEmail"] == "bob@acme.test"
+
+
+# 8. Docs: unbound task calls need --org / BRIDGE_ORG_ID, not the saved login org.
+
+
+def test_followup8_skill_docs_say_unbound_task_calls_need_an_explicit_org() -> None:
+    skill = REPO_ROOT / "skills" / "bridge-cli" / "SKILL.md"
+    twin = REPO_ROOT / "src" / "bridge_plugin" / "assets" / "skills" / "bridge-cli" / "SKILL.md"
+    assert skill.read_bytes() == twin.read_bytes()
+    text = skill.read_text(encoding="utf-8")
+    assert "the org saved by `brg auth login`, or the key itself" not in text
+    assert "The org saved by `brg auth login` is not used there" in text
+    assert "--org <organizationId>" in text and "BRIDGE_ORG_ID" in text
+
+
+# 9. Mermaid ids and labels are safe.
+
+
+def test_followup9_mermaid_keyword_ids_and_pipe_flow() -> None:
+    from bridge_plugin.commands.decide import _parse_flows_input
+
+    src = _parse_flows_input("start:Begin|end:Ship it")[0]["mermaidSource"]
+
+    assert 'n_end["Ship it"]' in src
+    assert "n_start --> n_end" in src
+    assert "\n  end" not in src
+
+
+def test_followup9_mermaid_ids_are_unique_and_labels_escaped() -> None:
+    from bridge_plugin.commands.decide import _parse_flows_input
+
+    flow = json.dumps(
+        [
+            {
+                "title": "Tricky",
+                "nodes": [
+                    {"id": "a-b", "label": 'Say "hi" [now]'},
+                    {"id": "a_b", "label": "left|right"},
+                ],
+                "edges": [{"from": "a-b", "to": "a_b", "label": "yes|no"}],
+            }
+        ]
+    )
+    src = _parse_flows_input(flow)[0]["mermaidSource"]
+
+    assert 'n_a_b["Say #quot;hi#quot; #91;now#93;"]' in src
+    assert 'n_a_b_2["left#124;right"]' in src
+    assert 'n_a_b -->|"yes#124;no"| n_a_b_2' in src
+
+
+# 10. A 409 with no error code is a block, decided from the body Bridge sent.
+
+
+def _raising(status: int, body: bytes) -> Any:
+    import urllib.error
+
+    def transport(req: Any, _timeout: float) -> tuple[int, bytes]:
+        raise urllib.error.HTTPError(req.full_url, status, "error", {}, io.BytesIO(body))  # type: ignore[arg-type]
+
+    return transport
+
+
+def test_followup10_bare_409_from_urllib_is_a_block(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"))
+
+    code, out = cli(["jobs", "claim", "job_1"], folder, env, _raising(409, b""))
+    assert code == EXIT_CONCURRENCY_BLOCK, out
+    assert json.loads(out)["error"] == "HTTP_409"
+
+    dup = json.dumps({"ok": False, "error": "TICKET_KEY_ALREADY_EXISTS"}).encode()
+    code, _ = cli(["tasks", "create", "Dup"], folder, env, _raising(409, dup))
+    assert code == EXIT_ERROR
+
+
+# 11. McpSession.from_config keeps the config's org, URL, repository, user and agency state.
+
+
+def test_followup11_from_config_carries_the_resolved_config(tmp_path: Path) -> None:
+    from bridge_plugin.client import BridgeClient
+    from bridge_plugin.config import resolve_config
+
+    folder = tmp_path / "ws"
+    bind(folder, "org_file", repository="acme/file")
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_flag"))
+    cfg = resolve_config(
+        cwd=folder,
+        env=env,
+        explicit_org="org_flag",
+        explicit_agency_org="org_agency",
+        explicit_url="https://bridge.example.test",
+        explicit_repo="acme/flag",
+        explicit_user="carol@acme.test",
+    )
+    session = mcp_server.McpSession.from_config(cfg, BridgeClient(cfg, transport=Recorder()))
+
+    again, _ = session.resolve()
+    assert again.organization_id == "org_flag"
+    assert again.agency_organization_id == "org_agency"
+    assert again.api_url == "https://bridge.example.test"
+    assert again.repository == "acme/flag"
+    assert again.user_email == "carol@acme.test"
+    assert again.is_internal_target is False
+
+    agency_session = mcp_server.McpSession.from_config(cfg.for_agency())
+    assert agency_session.resolve()[0].organization_id == "org_agency"
+
+
+def test_followup11_from_config_keeps_a_local_config_local(tmp_path: Path) -> None:
+    from bridge_plugin.config import resolve_config
+
+    folder = tmp_path / "personal"
+    folder.mkdir()
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_x"), BRIDGE_AGENCY_ORG_ID="org_agency")
+    cfg = resolve_config(cwd=folder, env=env)
+    assert cfg.work_bound is False
+
+    again, _ = mcp_server.McpSession.from_config(cfg).resolve()
+    assert again.work_bound is False
+
+
+# 12. tasks update --parent "" clears the parent with an explicit null.
+
+
+def test_followup12_tasks_update_empty_parent_sends_null(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, "org_a", repository="acme/web")
+    rec = Recorder(lambda c: (200, {"ok": True, "task": {"id": "t1"}}))
+    env = base_env(tmp_path, BRIDGE_API_KEY=make_key("org_a"))
+
+    code, out = cli(["tasks", "update", "t1", "--parent", ""], folder, env, rec)
+
+    assert code == EXIT_OK, out
+    body = rec.calls[-1]["body"]
+    assert "parentTaskId" in body and body["parentTaskId"] is None

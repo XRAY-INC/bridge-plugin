@@ -23,10 +23,16 @@ from .runtime import (
 )
 
 
+# The exact error codes that mean "a lease or a decision blocks you" (exit 2). The server's only
+# block code is LEASE_CONFLICT (fleet/leases, fleet/jobs, fleet/jobs/[id]/claim);
+# BLOCKED_ON_DECISION is the task status a decision block reports. Matched exactly, so a 500
+# such as LEASE_OPERATION_FAILED or SSRF_BLOCKED is an ordinary error (exit 1).
+BLOCK_ERROR_CODES = frozenset({"LEASE_CONFLICT", "BLOCKED_ON_DECISION"})
+
+
 def is_block_error_code(code: str | None) -> bool:
     """True for the error codes that mean a lease or a decision blocks the caller (exit 2)."""
-    upper = str(code or "").upper()
-    return bool(upper) and ("LEASE" in upper or "BLOCKED" in upper or upper in ("CONFLICT", "SCOPE_CONFLICT", "CLAIM_CONFLICT"))
+    return str(code or "").strip().upper() in BLOCK_ERROR_CODES
 
 
 @dataclass
@@ -208,11 +214,13 @@ class BridgeClient:
             except Exception:
                 raw_bytes = b""
             parsed = self._parse_json_bytes(raw_bytes)
+            # Decide the exit code from the body as Bridge sent it, before the HTTP_<n> default
+            # below fills in a missing error code (a bare 409 is still a block).
+            exit_code = self._map_status_to_exit_code(status_code, parsed)
             if "ok" not in parsed:
                 parsed["ok"] = False
             if "error" not in parsed:
                 parsed["error"] = f"HTTP_{status_code}"
-            exit_code = self._map_status_to_exit_code(status_code, parsed)
             return BridgeResponse(
                 ok=False,
                 status_code=status_code,
