@@ -593,3 +593,40 @@ def test_skill_doc_describes_canceled_filter() -> None:
         line = next(ln for ln in text.splitlines() if "--status CANCELED" in ln)
         assert "canceled tasks, including archived ones" in line
         assert "canceled/archived" not in line
+
+
+def test_start_claims_assignee_and_sends_actor_email(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, repository="acme/web")
+    rec = Recorder(_tasks_route([{"id": "task_1", "title": "Add PKCE", "status": "TODO"}]))
+
+    code, out = cli(
+        ["tasks", "start", "task_1", "--no-checkout"],
+        folder,
+        env_for(tmp_path, BRIDGE_USER_EMAIL="kate@acme.test"),
+        rec,
+    )
+
+    assert code == EXIT_OK, out
+    patches = _patches(rec)
+    assert len(patches) == 1
+    assert patches[0]["body"]["claimAssignee"] is True
+    assert patches[0]["body"]["actorEmail"] == "kate@acme.test"
+
+
+def test_update_sends_actor_email(tmp_path: Path) -> None:
+    folder = tmp_path / "ws"
+    bind(folder, repository="acme/web")
+    rec = Recorder(_update_route("TODO"))
+
+    code, out = cli(
+        ["tasks", "update", "t1", "--status", "DONE"],
+        folder,
+        env_for(tmp_path, BRIDGE_USER_EMAIL="kate@acme.test"),
+        rec,
+    )
+
+    assert code == EXIT_OK, out
+    patches = _patches(rec)
+    assert len(patches) == 1
+    assert patches[0]["body"]["actorEmail"] == "kate@acme.test"
