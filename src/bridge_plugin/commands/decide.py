@@ -24,6 +24,20 @@ from ..runtime import (
 
 # GET /api/v1/decide returns at most this many decisions (src/app/api/v1/decide/route.ts).
 DECIDE_LIST_MAX = 100
+# The one default page for decision lists: `brg decide list`, MCP `bridge_decide` list and the
+# MCP open-decision fetch. It is also the server's own default `limit`.
+DECIDE_LIST_DEFAULT = 50
+
+
+def decision_card_url(api_url: str | None, decision_id: str | None) -> str | None:
+    """Link to a decision card's page in the Bridge app (`/decide/<id>`)."""
+    did = str(decision_id or "").strip()
+    base = str(api_url or "").strip().rstrip("/")
+    if not did or not base:
+        return None
+    from urllib.parse import quote
+
+    return f"{base}/decide/{quote(did, safe='')}"
 
 def _parse_options_input(raw_options: str | None) -> list[dict[str, Any]]:
     if not raw_options:
@@ -311,7 +325,7 @@ def handle_decide_list(
         params["blockedTaskId"] = args.task
     raw_limit = getattr(args, "limit", None)
     try:
-        limit = DECIDE_LIST_MAX if raw_limit is None else int(raw_limit)
+        limit = DECIDE_LIST_DEFAULT if raw_limit is None else int(raw_limit)
     except (TypeError, ValueError):
         limit = 0
     if limit < 1:
@@ -557,7 +571,14 @@ def handle_decide_propose(
         idempotency_key=idempotency_key,
     )
     decision_obj = resp.data.get("decision") if isinstance(resp.data.get("decision"), dict) else {}
-    dec_id = decision_obj.get("id") or resp.data.get("decisionId") or "created"
+    real_dec_id = decision_obj.get("id") or resp.data.get("decisionId")
+    dec_id = real_dec_id or "created"
+    # The server does not return a link yet, so build it from the API URL unless it does.
+    decision_url = (
+        str(resp.data.get("decisionUrl") or "").strip() or decision_card_url(config.api_url, real_dec_id)
+        if resp.ok
+        else None
+    )
     distribution = resp.data.get("distribution") if isinstance(resp.data.get("distribution"), dict) else {}
     guest_links = resp.data.get("guestLinks") if isinstance(resp.data.get("guestLinks"), list) else []
 
@@ -567,6 +588,8 @@ def handle_decide_propose(
             f"Proposed Decision Card [{dec_id}] ({mode_badge}): {title}"
             + (f" (task {blocked_task_id})" if blocked_task_id else "")
         ]
+        if decision_url:
+            human_lines.append(f"  Card           : {decision_url}")
         dist_recs = (
             distribution.get("deliveries")
             if isinstance(distribution.get("deliveries"), list)
@@ -593,8 +616,11 @@ def handle_decide_propose(
     else:
         human = f"Error proposing decision: {resp.error}"
 
+    out = {**resp.data, "idempotencyKey": idempotency_key, "apiUrl": config.api_url}
+    if decision_url:
+        out["decisionUrl"] = decision_url
     emit_output(
-        {**resp.data, "idempotencyKey": idempotency_key, "apiUrl": config.api_url},
+        out,
         human,
         force_json=force_json,
         stdout_stream=stdout_stream,

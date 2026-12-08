@@ -40,7 +40,9 @@ brg auth whoami --verify
 # Bind current repository (.bridge/bridge.json) and keep local state in .bridge/* gitignored
 brg init
 
-# Bind or update repo -> project & client (also syncs repositoryFullName & clientName to /api/v1/projects)
+# Bind or update repo -> project & client (also syncs repositoryFullName & clientName to /api/v1/projects).
+# Inside git the repository stays the git repo's name (--repo overrides it); the project name is used
+# as the repository only for a folder outside git.
 brg link --repo acme-sync --project "Q4 Revenue Enablement" --client "Acme Corp"
 brg projects list --json
 brg projects set "Q4 Revenue Enablement" --repo acme-sync --client "Acme Corp"
@@ -50,6 +52,10 @@ brg user alice@acme.com --name "Alice Chen"  # Set machine-level default
 brg user bob --session                       # This workspace only (.bridge/session_user.json if git-ignored, else .git/bridge/; never committed)
 brg user --roster                            # View organization roster aliases (synced from Bridge or .bridge.json)
 ```
+
+A bare word after `brg user` must be an alias in the organization's roster (or pass an email address).
+Anything else, such as `brg user help`, exits `1` with `UNKNOWN_TEAMMATE` and saves nothing. Add
+`--email` or `--name` to set a teammate the roster does not know yet.
 
 ---
 
@@ -100,13 +106,23 @@ brg status-bar --reset
 
 ### Tasks & Dispatched Agent Jobs
 ```bash
-# List workspace tasks
+# List workspace tasks (`brg tasks` alone does the same; so do `brg decide`, `brg seam` and `brg jobs`)
 brg tasks list --status IN_PROGRESS --json
+brg tasks list --status CANCELED --json    # returns canceled tasks, including archived ones
 
 # Create a task filed under a project (defaults to the bound project) and assigned to a teammate (roster alias, email or 'me')
 brg tasks create "Add PKCE to OAuth login" --project "Web App" --assignee alice
+# --tier is kept only with --proof; without it Bridge records UNVERIFIED and the CLI warns.
+# The same title within 10 seconds returns the existing task: the output says "Reused task <id>" ("reused": true).
+brg tasks create "Add PKCE to OAuth login" --tier TIER1_READY --proof "PR #42 merged, CI green"
 
-# Checkout feat/<taskId>-<slug> (or --worktree, which also copies .bridge/bridge.json into the worktree) and bind branch -> taskId in .bridge/state.json
+# Add a note to a task's context-note history (--reason never overwrites the verification reasoning;
+# with --status BLOCKED_ON_DECISION it also records why the task is blocked)
+brg tasks update <taskId> --reason "Waiting on the API owner's review"
+
+# Checkout feat/<taskId>-<slug> (or --worktree, which also copies .bridge/bridge.json into the worktree) and bind branch -> taskId in .bridge/state.json.
+# Marks the task IN_PROGRESS in Bridge first. An id (or external id) Bridge doesn't know exits 1 with TASK_NOT_FOUND and
+# creates no branch. Offline or without an API key, it binds locally only and says the task was not checked.
 brg tasks start <taskId> --slug oauth-pkce
 
 # Submit a bounded <=280 char verification fact for two-sided task reconciliation
@@ -139,7 +155,8 @@ brg worktree rm oauth-pkce
 
 ### 1-Click Decisions (`decide`)
 ```bash
-# List open or resolved decisions
+# List open or resolved decisions: the newest 50 by default (the server's default; the MCP tool and
+# the context gate use the same), --limit up to 100. The result says when more exist.
 brg decide list --status OPEN --json
 brg decide show <decisionId> --json
 
@@ -147,7 +164,8 @@ brg decide show <decisionId> --json
 # With no bound task it checks this folder's project (or repository) only, not every card in the org.
 brg decide check --json
 
-# Propose & distribute a 1-Click Decision Card with AI confidence, caveats & extra context
+# Propose & distribute a 1-Click Decision Card with AI confidence, caveats & extra context.
+# Prints the card's link (<apiUrl>/decide/<id>, "decisionUrl" in JSON) to share with teammates.
 brg decide propose \
   --title "Session Token Storage" \
   --context "Choose between HttpOnly cookie session and Web Worker memory token" \

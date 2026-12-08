@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -265,7 +266,8 @@ def test_full_page_at_server_cap_is_flagged_uncertain(tmp_path: Path) -> None:
     env = _bind(tmp_path)
     seen: list[str] = []
     out = NonTTYBuffer()
-    run_cli(["decide", "list", "--json"], cwd=tmp_path, env=env, stdout_stream=out, transport=_list_transport(100, seen))
+    # Audit PR 14 (CLI-29): the default is 50; the cap is reached with --limit 100.
+    run_cli(["decide", "list", "--limit", "100", "--json"], cwd=tmp_path, env=env, stdout_stream=out, transport=_list_transport(100, seen))
     assert "limit=100" in seen[0]
     payload = json.loads(out.getvalue())
     assert payload["truncated"] is True
@@ -330,19 +332,19 @@ def _mcp(tmp_path: Path, transport: Any) -> tuple[Any, BridgeClient]:
     return cfg, BridgeClient(cfg, agent_id="claude-code", transport=transport, env=env)
 
 
-def test_mcp_decide_list_defaults_to_25_and_says_when_more_exist(tmp_path: Path) -> None:
-    """Each card carries options, criteria, scores, votes and comments: 100 is too big a default
-    tool result for an agent. 25 by default, asking for 26 so "more exist" is a fact."""
+def test_mcp_decide_list_defaults_to_50_and_says_when_more_exist(tmp_path: Path) -> None:
+    """Audit PR 14 (CLI-29): one default everywhere, the server's 50 (it was 25 here and 100 in the
+    CLI). It asks for 51 so "more exist" is a fact."""
     seen: list[str] = []
-    cfg, client = _mcp(tmp_path, _list_transport(26, seen))
+    cfg, client = _mcp(tmp_path, _list_transport(51, seen))
     res = handle_jsonrpc_message(
         {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bridge_decide", "arguments": {"action": "list"}}},
         config=cfg,
         client=client,
     )
-    assert any("limit=26" in url for url in seen)
+    assert any("limit=51" in url for url in seen)
     payload = json.loads(res["result"]["content"][0]["text"])
-    assert len(payload["decisions"]) == 25
+    assert len(payload["decisions"]) == 50
     assert payload["truncatedCertain"] is True
 
 
@@ -387,43 +389,44 @@ def _open_cards(n_other: int, mine: list[dict[str, Any]]) -> list[dict[str, Any]
     return mine + other
 
 
-def test_open_decisions_flag_a_full_org_page_even_when_few_are_this_repos(tmp_path: Path) -> None:
-    """The server pages before it filters by repository. 100 open cards in the org, 2 of them for
-    this repo: the old length check on the filtered list said "complete". The flag must come from
-    the unfiltered page, and the repository rule must be the server's own."""
-    seen: list[str] = []
-    mine = [
-        {"id": "own_project", "status": "OPEN", "repositoryFullName": "northstar/web-app", "rankings": []},
-        # Matched through the blocked task's project: the server returns it top-level too.
-        {"id": "via_task", "status": "OPEN", "project": {"repositoryFullName": "NorthStar/Web-App"}, "rankings": []},
-    ]
+def _server_filtered_transport(mine: list[dict[str, Any]], n_other: int, seen: list[str]) -> Any:
+    """Fakes GET /api/v1/decide on origin/main: `repository` is applied before the page is taken."""
 
     def transport(req: Any, _timeout: float) -> tuple[int, bytes]:
         seen.append(req.full_url)
-        cards = _open_cards(98, mine)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlparse(req.full_url).query))
+        cards = mine if query.get("repository") else _open_cards(n_other, mine)
+        cards = cards[: int(query.get("limit", "50"))]
         return 200, json.dumps({"ok": True, "count": len(cards), "decisions": cards}).encode("utf-8")
 
-    cfg, client = _mcp(tmp_path, transport)
+    return transport
+
+
+def test_open_decisions_ask_the_server_for_this_repository(tmp_path: Path) -> None:
+    """Audit PR 14 (CLI-29): the server now filters by repository before paging, so the fetch passes
+    `repository` instead of filtering the org's newest page here. 300 open cards elsewhere in the
+    org no longer hide this repo's older ones."""
+    seen: list[str] = []
+    mine = [
+        {"id": "own_project", "status": "OPEN", "repositoryFullName": "northstar/web-app", "rankings": []},
+        {"id": "via_task", "status": "OPEN", "project": {"repositoryFullName": "NorthStar/Web-App"}, "rankings": []},
+    ]
+    cfg, client = _mcp(tmp_path, _server_filtered_transport(mine, 300, seen))
     resp = _fetch_open_decisions(cfg, client)
-    assert "repository=" not in seen[0]
-    assert "limit=100" in seen[0] and "status=OPEN" in seen[0]
+    assert "repository=northstar%2Fweb-app" in seen[0]
+    assert "limit=51" in seen[0] and "status=OPEN" in seen[0]
     assert [d["id"] for d in resp.data["decisions"]] == ["own_project", "via_task"]
-    assert resp.data["count"] == 2
+    assert "truncated" not in resp.data
+
+
+def test_open_decisions_flag_more_when_the_repository_has_more_than_a_page(tmp_path: Path) -> None:
+    seen: list[str] = []
+    mine = [{"id": f"own_{i}", "status": "OPEN", "rankings": []} for i in range(60)]
+    cfg, client = _mcp(tmp_path, _server_filtered_transport(mine, 0, seen))
+    resp = _fetch_open_decisions(cfg, client)
+    assert len(resp.data["decisions"]) == 50
     assert resp.data["truncated"] is True
     assert "for this repository" in resp.data["note"]
-
-
-def test_open_decisions_not_flagged_when_the_org_page_is_not_full(tmp_path: Path) -> None:
-    mine = [{"id": "own", "status": "OPEN", "repositoryFullName": "northstar/web-app", "rankings": []}]
-
-    def transport(req: Any, _timeout: float) -> tuple[int, bytes]:
-        cards = _open_cards(40, mine)
-        return 200, json.dumps({"ok": True, "decisions": cards}).encode("utf-8")
-
-    cfg, client = _mcp(tmp_path, transport)
-    resp = _fetch_open_decisions(cfg, client)
-    assert [d["id"] for d in resp.data["decisions"]] == ["own"]
-    assert "truncated" not in resp.data
 
 
 def test_mcp_user_switch_can_resolve_a_teammate_from_the_server_roster(tmp_path: Path) -> None:

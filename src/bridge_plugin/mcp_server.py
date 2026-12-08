@@ -21,6 +21,8 @@ from .commands.context import (
     handle_context_pull,
 )
 from .commands.decide import (
+    DECIDE_LIST_DEFAULT,
+    DECIDE_LIST_MAX,
     handle_decide_annotate,
     handle_decide_check,
     handle_decide_edit,
@@ -405,51 +407,78 @@ def build_context_snapshot(config: BridgeConfig, client: BridgeClient) -> dict[s
     }
 
 
-OPEN_DECISIONS_PAGE = 100
-MCP_DECIDE_LIST_DEFAULT = 25
+# One default everywhere (see commands/decide.py): the CLI, this tool's list and the open-decision
+# fetch all show DECIDE_LIST_DEFAULT cards, the server's own default page.
+OPEN_DECISIONS_PAGE = DECIDE_LIST_DEFAULT
+MCP_DECIDE_LIST_DEFAULT = DECIDE_LIST_DEFAULT
 
 
-def _decision_in_repository(decision: Any, repository: str) -> bool:
-    """The server's own repository rule (GET /api/v1/decide): the card's effective project, its
-    own or its blocked task's, has this repositoryFullName, or one ending in `/<repository>`."""
+def _decision_outside_repository(decision: Any, repository: str) -> bool:
+    """True when a card states a repository and it is not this one.
+
+    The server's rule (GET /api/v1/decide): the card's effective project, its own or its blocked
+    task's, has this repositoryFullName, or one ending in `/<repository>`. A card that carries no
+    repository fields at all says nothing either way and is kept.
+    """
     if not isinstance(decision, dict):
+        return True
+    project = decision.get("project")
+    states_repo = "repositoryFullName" in decision or (
+        isinstance(project, dict) and "repositoryFullName" in project
+    ) or ("project" in decision and project is None)
+    if not states_repo:
         return False
-    project = decision.get("project") if isinstance(decision.get("project"), dict) else {}
-    repo = str(decision.get("repositoryFullName") or project.get("repositoryFullName") or "").lower()
+    project_repo = project.get("repositoryFullName") if isinstance(project, dict) else None
+    repo = str(decision.get("repositoryFullName") or project_repo or "").lower()
     want = repository.strip().lower()
-    return bool(repo) and (repo == want or repo.endswith(f"/{want}"))
+    return not (repo and (repo == want or repo.endswith(f"/{want}")))
 
 
 def _fetch_open_decisions(config: BridgeConfig, client: BridgeClient) -> Any:
     """Open decisions for the context gate, with an honest truncation flag.
 
-    The server pages (`take`) before it applies `repository`, so asking for this repository's
-    cards returned a filtered remainder of the org's newest page. With 300 open cards in the org
-    and 5 for this repo, the old call got back whatever few of the 5 were in the newest 100, and
-    a length check on that remainder could never tell. So this asks for the org's newest page
-    without the repository filter, applies the server's own repository rule here, and flags
-    truncation from the size of the unfiltered page, which is the only number that can tell.
+    GET /api/v1/decide applies `repository` before it takes the page, so this asks the server for
+    this repository's open cards directly. It asks for one more than it shows, so "more exist" is
+    a fact rather than a guess.
+
+    An older server ignores `repository` and returns the org's newest page. Cards from other
+    repositories are dropped here, and since this repository's older cards may then be missing
+    from that page, the result is marked possibly truncated.
     """
-    params: dict[str, Any] = {"status": "OPEN", "limit": OPEN_DECISIONS_PAGE}
+    params: dict[str, Any] = {"status": "OPEN", "limit": min(OPEN_DECISIONS_PAGE + 1, DECIDE_LIST_MAX)}
+    if config.repository:
+        params["repository"] = config.repository
     resp = client.request("GET", "/api/v1/decide", params=params, require_auth=False)
     if not (resp.ok and isinstance(resp.data, dict)):
         return resp
     decisions = resp.data.get("decisions")
     if not isinstance(decisions, list):
         return resp
-    page_full = len(decisions) >= OPEN_DECISIONS_PAGE
+    more_exist = len(decisions) > OPEN_DECISIONS_PAGE
+    filter_ignored = False
     if config.repository:
-        decisions = [d for d in decisions if _decision_in_repository(d, config.repository)]
+        resp.data["repository"] = config.repository
+        kept = [d for d in decisions if not _decision_outside_repository(d, config.repository)]
+        filter_ignored = len(kept) != len(decisions)
+        decisions = kept
+    if more_exist:
+        decisions = decisions[:OPEN_DECISIONS_PAGE]
+    if more_exist or filter_ignored:
         resp.data["decisions"] = decisions
         resp.data["count"] = len(decisions)
-        resp.data["repository"] = config.repository
-    if page_full:
         resp.data["truncated"] = True
+        resp.data["truncatedCertain"] = more_exist and not filter_ignored
+    if filter_ignored:
         resp.data["note"] = (
-            f"The org has at least {OPEN_DECISIONS_PAGE} open decisions, the server's page size; "
-            "older open decisions"
+            "Bridge returned open decisions from other repositories (an older server that ignores "
+            "the repository filter); they were dropped, and older open decisions for this "
+            "repository may be missing. Run 'brg decide list --status OPEN --limit 100' to see more."
+        )
+    elif more_exist:
+        resp.data["note"] = (
+            f"Showing the newest {OPEN_DECISIONS_PAGE} open decisions"
             + (" for this repository" if config.repository else "")
-            + " may be missing."
+            + "; older open ones exist. Run 'brg decide list --status OPEN --limit 100' to see more."
         )
     return resp
 
@@ -838,10 +867,9 @@ def call_mcp_tool_handler(
                 status=args_dict.get("status"),
                 urgency=args_dict.get("urgency"),
                 task=args_dict.get("task_id"),
-                # Smaller than the CLI's 100: each card carries options, criteria, scores, votes and
-                # comments, so 100 of them is a large tool result for an agent. `limit` (1-100) and
-                # `status` are in the tool schema, and the result says when more exist. 0 or junk is
-                # passed through so it gets the CLI's INVALID_LIMIT, not a silent default.
+                # The same default as the CLI and the server (50). `limit` (1-100) and `status` are
+                # in the tool schema, and the result says when more exist. 0 or junk is passed
+                # through so it gets the CLI's INVALID_LIMIT, not a silent default.
                 limit=(
                     MCP_DECIDE_LIST_DEFAULT
                     if args_dict.get("limit") is None or args_dict.get("limit") == ""

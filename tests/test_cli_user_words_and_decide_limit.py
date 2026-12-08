@@ -81,7 +81,8 @@ def _decisions(n: int) -> list[dict[str, Any]]:
     ]
 
 
-def test_decide_list_defaults_to_server_max_and_flags_a_full_page(tmp_path: Path) -> None:
+def test_decide_list_at_server_max_flags_a_full_page(tmp_path: Path) -> None:
+    # Audit PR 14 (CLI-29): the default is now 50, the server's own; --limit 100 is the cap.
     env = _env(tmp_path)
     seen: list[str] = []
 
@@ -90,7 +91,7 @@ def test_decide_list_defaults_to_server_max_and_flags_a_full_page(tmp_path: Path
         return 200, json.dumps({"ok": True, "decisions": _decisions(100)}).encode("utf-8")
 
     out = NonTTYBuffer()
-    code = run_cli(["decide", "list", "--json"], cwd=tmp_path, env=env, stdout_stream=out, transport=transport)
+    code = run_cli(["decide", "list", "--limit", "100", "--json"], cwd=tmp_path, env=env, stdout_stream=out, transport=transport)
     assert code == 0
     assert "limit=100" in seen[0]
     payload = json.loads(out.getvalue())

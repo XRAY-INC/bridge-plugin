@@ -41,6 +41,7 @@ from ..runtime import (
     EXIT_OK,
     detect_git_branch,
     detect_git_repo_slug,
+    detect_git_root,
     detect_runtime_context,
     emit_output,
     format_table,
@@ -319,12 +320,19 @@ def handle_auth_whoami(
 def _fetch_server_roster_if_needed(
     config: BridgeConfig,
     client: BridgeClient | None,
+    *,
+    force: bool = False,
 ) -> dict[str, dict[str, str]]:
-    """Return active workspace roster, querying /api/v1/fleet/context once if local roster is empty."""
+    """Return the workspace roster, asking /api/v1/fleet/context when the local one is empty.
+
+    `force=True` asks the server even when a roster is cached: a teammate who joined after the
+    cache was written is missing from it, and only the server knows them.
+    """
     roster_map = dict(config.team_roster)
-    if roster_map or client is None or not config.is_authenticated:
+    if (roster_map and not force) or client is None or not config.is_authenticated:
         return roster_map
-    return fetch_server_roster(config, client) or roster_map
+    # Merge: the server knows newer teammates; cached entries it no longer lists stay usable.
+    return {**roster_map, **fetch_server_roster(config, client)}
 
 
 def fetch_server_roster(
@@ -350,6 +358,16 @@ def fetch_server_roster(
     except Exception:
         pass
     return normalize_team_roster(raw_roster)
+
+
+# Verbs people type after `brg user` as if it had subcommands. Unlike RESERVED_USER_WORDS they
+# have no meaning of their own, but they are never expanded to <word>@<emailDomain> either.
+_USER_VERB_WORDS = frozenset({"help", "set", "add", "remove", "switch", "use"})
+
+
+def _is_command_word(value: str, roster: Mapping[str, Any] | None = None) -> bool:
+    word = value.strip().lower()
+    return is_reserved_user_word(word, roster) or (word in _USER_VERB_WORDS and word not in (roster or {}))
 
 
 def _normalize_user_subcommand(args: Any, roster: Mapping[str, Any] | None = None) -> None:
@@ -501,8 +519,39 @@ def handle_user(
         return EXIT_OK
 
     roster_map = dict(config.team_roster)
-    if raw_ident and "@" not in str(raw_ident) and str(raw_ident).strip().lower() not in roster_map and not config.email_domain:
-        roster_map = _fetch_server_roster_if_needed(config, client)
+    bare_word = bool(raw_ident) and "@" not in str(raw_ident)
+    if bare_word and str(raw_ident).strip().lower() not in roster_map:
+        # A cached roster can be stale (a teammate who joined since): ask the server again.
+        roster_map = _fetch_server_roster_if_needed(config, client, force=True)
+    if (
+        bare_word
+        and str(raw_ident).strip().lower() not in roster_map
+        and not explicit_email
+        and not explicit_name
+        and not (config.email_domain and not _is_command_word(str(raw_ident), roster_map))
+    ):
+        # A bare word is a teammate only when the roster knows it, or when an emailDomain is set
+        # and the word is not a command word (then it is <word>@<emailDomain>). Anything else is
+        # far more often a mistyped command (`brg user help`, `set`, `switch`) than a person, and
+        # saving it made every later seam, claim and decision come from a teammate called "Help".
+        word = str(raw_ident).strip()
+        emit_output(
+            {
+                "ok": False,
+                "error": "UNKNOWN_TEAMMATE",
+                "identifier": word,
+                "message": (
+                    f"'{word}' is not an alias in this organization's roster. Pass an email address "
+                    f"('brg user {word}@<domain>'), add --email/--name to set it anyway, or see "
+                    "'brg user --roster'."
+                ),
+            },
+            f"Error: '{word}' is not a teammate alias in the roster. Use an email address, add "
+            "--email or --name to set it anyway, or see 'brg user --roster'.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_ERROR
 
     resolved = resolve_user_identity(
         raw_ident,
@@ -625,6 +674,41 @@ def _ignore_local_state(root: Path) -> bool:
     return True
 
 
+def _init_repository(args: Any, config: BridgeConfig, project_name: str | None) -> str:
+    """The repository `brg init` binds: the git repository's name wins over the project name.
+
+    Order: --repo; BRIDGE_REPO; the repository this folder is already bound to, unless it was only
+    derived from the project; the git repository (remote slug, or its folder); and only for a
+    folder outside git, the project name, then the folder name.
+
+    A bound repository equal to the projectName stored in the same config file was derived from
+    that project (outside git, or by the old bug that used the project name inside git), not
+    chosen. It follows the project: outside git it becomes the new project's name, inside git the
+    git slug. A project is a grouping, not a repository: using its name as the repository made
+    seams from this checkout miss every other checkout of the same repo.
+    """
+    explicit = str(getattr(args, "repo", None) or config.env.get("BRIDGE_REPO") or "").strip()
+    if explicit:
+        return explicit
+    in_git = detect_git_root(cwd=config.workspace_root) is not None
+    bound_repo = ""
+    bound_project = ""
+    if config.config_path is not None:
+        try:
+            file_data = json.loads(Path(config.config_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            file_data = {}
+        if isinstance(file_data, dict):
+            bound_repo = str(file_data.get("repository") or file_data.get("repo") or "").strip()
+            bound_project = str(file_data.get("projectName") or "").strip()
+    derived = bool(bound_repo) and bound_repo == bound_project
+    if bound_repo and not derived:
+        return bound_repo
+    if in_git:
+        return detect_git_repo_slug(cwd=config.workspace_root, env=config.env).strip()
+    return (project_name or detect_git_repo_slug(cwd=config.workspace_root, env=config.env)).strip()
+
+
 def handle_init(
     args: Any,
     config: BridgeConfig,
@@ -666,12 +750,7 @@ def handle_init(
         or config.client_name
         or ""
     ).strip() or None
-    repo = (
-        getattr(args, "repo", None)
-        or project_name
-        or config.repository
-        or detect_git_repo_slug(cwd=config.workspace_root)
-    ).strip()
+    repo = _init_repository(args, config, project_name)
     api_url = (getattr(args, "url", None) or config.api_url or DEFAULT_API_URL).strip()
     agency_org_id = (
         getattr(args, "agency_org", None)

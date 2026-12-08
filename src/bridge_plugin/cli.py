@@ -407,8 +407,8 @@ def build_parser() -> argparse.ArgumentParser:
     dec_list_p.add_argument(
         "--limit",
         type=int,
-        default=100,
-        help="Max decisions, 1-100; larger values are clamped to 100, the server's page size. A note says when more exist.",
+        default=None,
+        help="Max decisions, 1-100 (default 50, the server's default); larger values are clamped to 100, the server's cap. A note says when more exist.",
     )
     dec_list_p.add_argument("--json", action="store_true", default=False)
 
@@ -547,6 +547,11 @@ def build_parser() -> argparse.ArgumentParser:
     t_start_p.add_argument("--job", help="Associated agent job ID.")
     t_start_p.add_argument("--worktree", action="store_true", help="Create isolated git worktree.")
     t_start_p.add_argument("--no-checkout", action="store_true", help="Bind state without git checkout.")
+    t_start_p.add_argument(
+        "--reopen",
+        action="store_true",
+        help="Mark a DONE or verified task IN_PROGRESS again (by default a finished task is not reopened).",
+    )
     t_start_p.add_argument("--json", action="store_true", default=False)
 
     t_verify_p = tasks_sub.add_parser("verify", help="Ingest bounded <=280 char verification fact for two-sided task reconciliation.")
@@ -560,7 +565,14 @@ def build_parser() -> argparse.ArgumentParser:
     t_update_p.add_argument("task_id", help="Task ID.")
     t_update_p.add_argument("--status", help="New status (BACKLOG, TODO, IN_PROGRESS, BLOCKED_ON_DECISION, DONE, CANCELED).")
     t_update_p.add_argument("--parent", dest="parent_id", default=None, help="Parent task ID or external tracker reference.")
-    t_update_p.add_argument("--reason", help="Steering rationale or update note.")
+    t_update_p.add_argument(
+        "--reason",
+        help=(
+            "Update note, added to the task's context notes. On a task that is (or is being set) "
+            "BLOCKED_ON_DECISION it also becomes the block's rationale. An empty --reason \"\" sends "
+            "nothing: it never clears a saved rationale."
+        ),
+    )
     t_update_p.add_argument("--tier", help="Verification tier override.")
     t_update_p.add_argument("--json", action="store_true", default=False)
 
@@ -940,7 +952,7 @@ def run_cli(
     cmd = getattr(args, "command", None)
 
     if cmd == "auth":
-        sub = getattr(args, "auth_action", "whoami")
+        sub = getattr(args, "auth_action", None) or "whoami"
         if sub == "login":
             return handle_auth_login(
                 args,
@@ -1022,7 +1034,7 @@ def run_cli(
         return handle_setup(args, config, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "seam":
-        sub = getattr(args, "seam_action", "list")
+        sub = getattr(args, "seam_action", None) or "list"
         if sub in ("win", "decision", "friction", "handoff"):
             args.tag = sub.upper()
             return handle_seam_log(
@@ -1050,7 +1062,7 @@ def run_cli(
             return handle_seam_flush(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "decide":
-        sub = getattr(args, "decide_action", "list")
+        sub = getattr(args, "decide_action", None) or "list"
         if sub == "list":
             return handle_decide_list(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
         if sub == "show":
@@ -1071,7 +1083,7 @@ def run_cli(
             return handle_decide_check(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "tasks":
-        sub = getattr(args, "tasks_action", "list")
+        sub = getattr(args, "tasks_action", None) or "list"
         if sub == "list":
             return handle_tasks_list(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
         if sub == "create":
@@ -1104,7 +1116,7 @@ def run_cli(
             return handle_tasks_capsule(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "jobs":
-        sub = getattr(args, "jobs_action", "list")
+        sub = getattr(args, "jobs_action", None) or "list"
         if sub == "list":
             return handle_jobs_list(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
         if sub == "dispatch":
@@ -1129,7 +1141,7 @@ def run_cli(
         return handle_worktree(args, config, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "scratchpad":
-        sub = getattr(args, "scratchpad_action", "read")
+        sub = getattr(args, "scratchpad_action", None) or "read"
         if sub == "write":
             return handle_scratchpad_write(
                 args,
@@ -1142,7 +1154,7 @@ def run_cli(
         return handle_scratchpad_read(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "memory":
-        sub = getattr(args, "memory_action", "list")
+        sub = getattr(args, "memory_action", None) or "list"
         if sub == "pin":
             if getattr(args, "body_flag", None) and not getattr(args, "body", None):
                 args.body = args.body_flag
