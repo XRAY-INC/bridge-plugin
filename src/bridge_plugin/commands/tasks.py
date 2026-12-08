@@ -8,13 +8,12 @@ from pathlib import Path
 from typing import Any
 
 from ..client import BridgeClient
+from .auth import fetch_server_roster
 from ..config import (
     BridgeConfig,
     bind_branch_state,
     get_branch_state,
     hydrate_worktree_config,
-    normalize_team_roster,
-    save_cached_roster,
 )
 from ..runtime import (
     EXIT_AUTH_MISSING,
@@ -116,40 +115,39 @@ def _resolve_assignee(
     """Resolve `--assignee` (alias, email, mailbox, `me`, or a membership id) to a membership id.
 
     The server takes `assigneeMembershipId` and silently drops one it can't find in the org, so
-    the CLI resolves it through the roster (cached, then /api/v1/fleet/context) and refuses
-    anything it can't match.
+    the CLI resolves it and refuses anything it can't match. A local alias (a hand-written
+    `teamRoster` in bridge.json has no membership ids) is first mapped to its email; that email,
+    the alias and the raw value are then matched against the roster, cached and then the
+    server's (/api/v1/fleet/context), which carries membershipIds.
     """
     want = raw.strip().lower()
     if want == "me":
         want = (config.user_email or config.user_alias or "").strip().lower()
         if not want:
             return None
+    candidates = {want}
+    local = config.team_roster.get(want) if isinstance(config.team_roster, dict) else None
+    if isinstance(local, dict):
+        email = str(local.get("email") or "").strip().lower()
+        if email:
+            candidates.add(email)
+            candidates.add(email.split("@", 1)[0])
+        if local.get("alias"):
+            candidates.add(str(local["alias"]).lower())
+    elif "@" not in want and config.email_domain:
+        candidates.add(f"{want}@{config.email_domain.lower()}")
 
     def _match(roster: dict[str, dict[str, str]]) -> str | None:
         for key, entry in roster.items():
             mid = str(entry.get("membershipId") or "").strip()
             if not mid:
                 continue
-            email = str(entry.get("email") or "").strip().lower()
-            if want in (key, mid.lower(), email, str(entry.get("alias") or "").lower()):
+            names = {key, mid.lower(), str(entry.get("email") or "").strip().lower(), str(entry.get("alias") or "").lower()}
+            if candidates & names:
                 return mid
         return None
 
-    found = _match(dict(config.team_roster))
-    if found:
-        return found
-    params: dict[str, Any] = {"days": 1}
-    if config.organization_id:
-        params["organizationId"] = config.organization_id
-    resp = client.request("GET", "/api/v1/fleet/context", params=params)
-    raw_roster = resp.data.get("teamRoster") if resp.ok and isinstance(resp.data, dict) else None
-    if raw_roster:
-        try:
-            save_cached_roster(config.workspace_root, raw_roster)
-        except Exception:
-            pass
-        return _match(normalize_team_roster(raw_roster))
-    return None
+    return _match(dict(config.team_roster)) or _match(fetch_server_roster(config, client))
 
 
 def handle_tasks_create(
@@ -290,8 +288,13 @@ def handle_tasks_update(
     status_val = getattr(args, "status", None)
     if status_val:
         body["status"] = str(status_val).strip().upper()
-    parent_id = getattr(args, "parent_id", None) or getattr(args, "parent", None)
+    parent_id = getattr(args, "parent_id", None)
+    if parent_id is None:
+        parent_id = getattr(args, "parent", None)
     if parent_id is not None:
+        # Deliberate null: `--parent ""` clears the link, and the PATCH schema takes
+        # `.nullable()` for both fields. This is the one place the CLI sends null on purpose,
+        # so `""` must not be collapsed to "not given" above.
         body["parentTaskId"] = str(parent_id).strip() or None
         body["externalParentRef"] = str(parent_id).strip() or None
     reason = getattr(args, "reason", None)

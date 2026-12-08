@@ -324,19 +324,32 @@ def _fetch_server_roster_if_needed(
     roster_map = dict(config.team_roster)
     if roster_map or client is None or not config.is_authenticated:
         return roster_map
+    return fetch_server_roster(config, client) or roster_map
+
+
+def fetch_server_roster(
+    config: BridgeConfig,
+    client: BridgeClient | None,
+) -> dict[str, dict[str, str]]:
+    """The org's roster from /api/v1/fleet/context (with membershipIds), cached in .bridge/roster.json.
+
+    Always asks the server: callers use it when a name is missing from the local roster, which
+    may be a hand-written `teamRoster` in bridge.json rather than the org's real one.
+    """
+    if client is None or not config.is_authenticated:
+        return {}
     params: dict[str, Any] = {"days": 7}
     if config.organization_id:
         params["organizationId"] = config.organization_id
     resp = client.request("GET", "/api/v1/fleet/context", params=params, require_auth=False)
-    if resp.ok and isinstance(resp.data, dict):
-        raw_roster = resp.data.get("teamRoster") or []
-        if raw_roster:
-            roster_map = normalize_team_roster(raw_roster)
-            try:
-                save_cached_roster(config.workspace_root, raw_roster)
-            except Exception:
-                pass
-    return roster_map
+    raw_roster = resp.data.get("teamRoster") if resp.ok and isinstance(resp.data, dict) else None
+    if not raw_roster:
+        return {}
+    try:
+        save_cached_roster(config.workspace_root, raw_roster)
+    except Exception:
+        pass
+    return normalize_team_roster(raw_roster)
 
 
 def _normalize_user_subcommand(args: Any, roster: Mapping[str, Any] | None = None) -> None:
@@ -506,7 +519,7 @@ def handle_user(
             user_name=resolved["name"],
             user_alias=resolved["alias"],
         )
-        scope_label = "session (.bridge/session_user.json)"
+        scope_label = f"session ({saved_path})"
     else:
         saved_path = save_user_identity_credentials(
             user_email=resolved["email"],

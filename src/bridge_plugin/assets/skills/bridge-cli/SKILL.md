@@ -22,7 +22,7 @@ Use this skill when driving **Bridge (`https://bridge.xray.tech`)** from a termi
 3. **Repository Binding (`.bridge/bridge.json`, with legacy `.bridge.json` fallback):** Created via `brg init` or `brg link`.
 4. **User Credentials (`~/.config/bridge/credentials.json`):** Saved via `brg auth login` (`0600` permissions).
 
-**CI and other unbound folders.** An API key alone does not bind a folder: without `.bridge/bridge.json`, seams, claims and other session telemetry are refused with exit `3` (`LOCAL_WORKSPACE_UNBOUND`). In CI, set `BRIDGE_ORG_ID` next to `BRIDGE_API_KEY` (or commit `.bridge/bridge.json`). Explicit task calls (`brg tasks list`, `brg tasks create`) also work outside a bound folder when an organization is known from `--org`, `BRIDGE_ORG_ID`, the org saved by `brg auth login`, or the key itself.
+**CI and other unbound folders.** An API key alone does not bind a folder: without `.bridge/bridge.json`, seams, claims and other session telemetry are refused with exit `3` (`LOCAL_WORKSPACE_UNBOUND`). In CI, set `BRIDGE_ORG_ID` next to `BRIDGE_API_KEY` (or commit `.bridge/bridge.json`). Explicit task calls (`brg tasks list`, `brg tasks create`) also work outside a bound folder when you pass `--org <organizationId>` or set `BRIDGE_ORG_ID`. The org saved by `brg auth login` is not used there, so a personal folder never reaches the work organization just because the machine is logged in.
 
 ```yaml
 # GitHub Actions
@@ -47,7 +47,7 @@ brg projects set "Q4 Revenue Enablement" --repo acme-sync --client "Acme Corp"
 
 # Set active teammate identity (for shared logins or pair sessions)
 brg user alice@acme.com --name "Alice Chen"  # Set machine-level default
-brg user bob --session                       # Scope identity strictly to this workspace (.bridge/session_user.json)
+brg user bob --session                       # This workspace only (.bridge/session_user.json if git-ignored, else .git/bridge/; never committed)
 brg user --roster                            # View organization roster aliases (synced from Bridge or .bridge.json)
 ```
 

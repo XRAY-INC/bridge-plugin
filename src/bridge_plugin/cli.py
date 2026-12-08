@@ -160,7 +160,7 @@ def build_parser() -> argparse.ArgumentParser:
             "--session",
             action="store_true",
             default=False,
-            help="Scope identity strictly to this workspace (.bridge/session_user.json) instead of machine credentials.",
+            help="Scope identity to this workspace (.bridge/session_user.json when git-ignored, else the repo's .git/bridge/) instead of machine credentials.",
         )
         user_p.add_argument("--roster", action="store_true", default=False, help="List workspace roster aliases.")
         user_p.add_argument("--clear", action="store_true", default=False, help="Clear saved teammate identity.")
