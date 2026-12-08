@@ -1,9 +1,10 @@
-"""Stdio JSON-RPC 2.0 MCP Server for Bridge: 3 Resources, 3 Prompts, and 8 Consolidated Tools (<900 schema tokens)."""
+"""Stdio JSON-RPC 2.0 MCP Server for Bridge: 3 Resources, 3 Prompts, and 8 Consolidated Tools (<1300 schema tokens)."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any, Mapping
@@ -117,155 +118,187 @@ MCP_PROMPTS: list[dict[str, Any]] = [
 ]
 
 # ---------------------------------------------------------------------------
-# 3. Eight Consolidated Action Tools (< 900 total schema tokens)
+# 3. Eight Consolidated Action Tools (< 1300 total schema tokens; every field a handler reads is declared,
+#    old names are listed as deprecated in the descriptions, and only `action` defaults are spelled out
+#    where the default writes: the handlers apply the rest)
 # ---------------------------------------------------------------------------
 
+_S: dict[str, Any] = {"type": "string"}
+_B: dict[str, Any] = {"type": "boolean"}
+_I: dict[str, Any] = {"type": "integer"}
+# Every tool takes these: the folder (absolute, or relative to the project) and the org the call is
+# for. Config, key and teammate are re-resolved from them on every call, so `brg init` or an
+# identity switch after the session started takes effect at once.
+_COMMON: dict[str, Any] = {"cwd": _S, "org": _S, "internal": _B}
+
+
+def _tool(name: str, description: str, props: dict[str, Any], **extra: Any) -> dict[str, Any]:
+    return {"name": name, "description": description, "inputSchema": {"type": "object", "properties": {**props, **_COMMON}, **extra}}
+
+
 MCP_TOOLS: list[dict[str, Any]] = [
-    {
-        "name": "bridge_context",
-        "description": "Read/update Bridge status, branch, claims, user, scratchpad.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "topic": {"type": "string"},
-                "write_topic": {"type": "string"},
-                "write_body": {"type": "string"},
-                "user": {"type": "string"},
-                "session": {"type": "boolean"},
-            },
+    _tool(
+        "bridge_context",
+        "Read/update status, branch, claims, user, scratchpad.",
+        {
+            "user": _S,
+            "email": _S,
+            "name": _S,
+            "session": _B,
+            "write_topic": _S,
+            "write_body": _S,
+            "repo": _S,
+            "branch": _S,
         },
-    },
-    {
-        "name": "bridge_context_pull",
-        "description": "Pull 7d org context: tasks, decisions, leases, seams, briefs, corrections.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "days": {"type": "integer", "default": 7},
-                "team": {"type": "string"},
-                "repo": {"type": "string"},
-            },
+    ),
+    _tool(
+        "bridge_context_pull",
+        "Pull 7d org context: tasks, decisions, leases, seams, briefs.",
+        {"days": _I, "team": _S, "repo": _S},
+    ),
+    _tool(
+        "bridge_brief_latest",
+        "ORG/TEAM Morning Briefs and 72h corrections.",
+        {"team": _S, "kind": {"type": "string", "enum": ["DAILY_BRIEF", "ACCOMPLISHMENT_DIGEST", "TEAM_ROLLUP"]}},
+    ),
+    _tool(
+        "bridge_seam",
+        "Log/edit/retract/list seams (list is org-wide unless repo set).",
+        {
+            "action": {"type": "string", "enum": ["log", "edit", "retract", "list"], "default": "log"},
+            "tag": {"type": "string", "enum": ["win", "decision", "friction", "handoff"]},
+            "summary": _S,
+            "seam_id": _S,
+            "task_id": _S,
+            "job_id": _S,
+            "project": _S,
+            "repo": _S,
+            "branch": _S,
+            "commit_sha": _S,
+            "agent": _S,
+            "confidence": _I,
+            "user": _S,
+            "created_at": _S,
+            "historical": _B,
+            "bind_repo": _B,
+            "limit": _I,
         },
-    },
-    {
-        "name": "bridge_brief_latest",
-        "description": "Fetch ORG/TEAM Morning Briefs and 72h corrections.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "team": {"type": "string"},
-                "kind": {"type": "string", "enum": ["DAILY_BRIEF", "ACCOMPLISHMENT_DIGEST", "TEAM_ROLLUP"]},
-            },
+    ),
+    _tool(
+        "bridge_decide",
+        "List/propose/edit/annotate/score/resolve/check 1-Click Decisions.",
+        {
+            "action": {"type": "string", "enum": ["list", "propose", "edit", "annotate", "score", "resolve", "status"]},
+            "decision_id": _S,
+            "title": _S,
+            "context": _S,
+            "urgency": {"type": "string", "enum": ["CRITICAL", "HIGH", "STANDARD", "LOW"]},
+            "mode": {"type": "string", "enum": ["BLOCKING", "ADVISORY"]},
+            "to": _S,
+            "options": _S,
+            "criteria": _S,
+            "scores": _S,
+            "flow": _S,
+            "confidence": {"description": "0-100|high|med|low"},
+            "confidence_reason": _S,
+            "caveats": {"description": "string|string[]"},
+            "append_caveats": _B,
+            "replace_caveats": _B,
+            "additional_info": _S,
+            "append_info": _B,
+            "replace_info": _B,
+            "option": _S,
+            "criterion": _S,
+            "score": {"type": "integer", "minimum": 1, "maximum": 10},
+            "weight": _I,
+            "rationale": _S,
+            "task_id": _S,
+            "job_id": _S,
+            "status": _S,
+            "limit": {"type": "integer", "minimum": 1, "maximum": 100},
         },
-    },
-    {
-        "name": "bridge_seam",
-        "description": "Log, edit, retract, or list seams.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["log", "edit", "retract", "list"], "default": "log"},
-                "tag": {"type": "string", "enum": ["win", "decision", "friction", "handoff"], "default": "win"},
-                "summary": {"type": "string"},
-                "seam_id": {"type": "string"},
-                "task_id": {"type": "string"},
-                "project": {"type": "string"},
-                "user": {"type": "string"},
-                "created_at": {"type": "string"},
-                "historical": {"type": "boolean"},
-            },
+    ),
+    _tool(
+        "bridge_scope",
+        "Claim/release/list leases; freeze/savepoint/undo files.",
+        {
+            "action": {"type": "string", "enum": ["claim", "release", "list", "freeze", "unfreeze", "savepoint", "undo"]},
+            "globs": {"type": "array", "items": _S},
+            "ttl": _S,
+            "reason": _S,
+            "lease_id": _S,
+            "all": _B,
+            "branch": _S,
+            "repo": _S,
+            "agent": _S,
         },
-    },
-    {
-        "name": "bridge_decide",
-        "description": "List, propose, edit, annotate, score, resolve, or check 1-Click Decisions.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["list", "propose", "edit", "annotate", "score", "resolve", "status"],
-                    "default": "list",
-                },
-                "decision_id": {"type": "string"},
-                "title": {"type": "string"},
-                "context": {"type": "string"},
-                "urgency": {"type": "string", "enum": ["CRITICAL", "HIGH", "STANDARD", "LOW"]},
-                "mode": {"type": "string", "enum": ["BLOCKING", "ADVISORY"]},
-                "to": {"type": "string"},
-                "options": {"type": "string"},
-                "criteria": {"type": "string"},
-                "confidence": {"description": "0-100|high|med|low"},
-                "confidence_reason": {"type": "string"},
-                "caveats": {"description": "string|string[]"},
-                "append_caveats": {"type": "boolean"},
-                "additional_info": {"type": "string"},
-                "option": {"type": "string"},
-                "criterion": {"type": "string"},
-                "score": {"type": "integer", "minimum": 1, "maximum": 10},
-                "rationale": {"type": "string"},
-                "task_id": {"type": "string"},
-                # list filters, kept bare for the schema's 900-token budget: status is any
-                # DecisionStatus (case-insensitive), limit defaults to 25.
-                "status": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-            },
+    ),
+    _tool(
+        "bridge_job",
+        "List/dispatch/claim/complete/compile agent jobs.",
+        {
+            "action": {"type": "string", "enum": ["list", "dispatch", "claim", "complete", "capsule"]},
+            "job_id": _S,
+            "task_id": _S,
+            "status": _S,
+            "globs": _S,
+            "ttl": _I,
+            "branch": _S,
+            "agent": _S,
+            "goal": _S,
+            "capsule_id": _S,
+            "verify_cmd": _S,
+            "harness": _S,
+            "markdown": _S,
+            "compile_all": _B,
+            "pr_url": _S,
+            "commit_sha": _S,
+            "files": _S,
+            "notes": _S,
+            "failed": _B,
         },
-    },
-    {
-        "name": "bridge_scope",
-        "description": "Claim/release/list leases; freeze/savepoint/undo files.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {
-                    "type": "string",
-                    "enum": ["claim", "release", "list", "freeze", "unfreeze", "savepoint", "undo"],
-                    "default": "list",
-                },
-                "globs": {"type": "array", "items": {"type": "string"}},
-                "ttl": {"type": "string"},
-                "reason": {"type": "string"},
-                "lease_id": {"type": "string"},
-                "all": {"type": "boolean"},
-            },
+    ),
+    _tool(
+        "bridge_fact",
+        "Ingest a <=280-char verification fact for a task.",
+        {
+            "statement": _S,
+            "task_id": _S,
+            "kind": {"type": "string", "enum": ["OUTCOME", "DECISION", "COMMITMENT", "BLOCKER", "ACCOMPLISHMENT"]},
+            "confidence": {"type": "integer", "minimum": 1, "maximum": 100},
         },
-    },
-    {
-        "name": "bridge_job",
-        "description": "List, dispatch, claim, complete, or compile agent jobs.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "action": {"type": "string", "enum": ["list", "dispatch", "claim", "complete", "capsule"], "default": "list"},
-                "job_id": {"type": "string"},
-                "task_id": {"type": "string"},
-                "globs": {"type": "string"},
-                "pr_url": {"type": "string"},
-                "commit_sha": {"type": "string"},
-                "notes": {"type": "string"},
-            },
-        },
-    },
-    {
-        "name": "bridge_fact",
-        "description": "Ingest <=280-char verification fact for task reconciliation.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "statement": {"type": "string"},
-                "task_id": {"type": "string"},
-                "kind": {
-                    "type": "string",
-                    "enum": ["OUTCOME", "DECISION", "COMMITMENT", "BLOCKER", "ACCOMPLISHMENT"],
-                    "default": "OUTCOME",
-                },
-                "confidence": {"type": "integer", "minimum": 1, "maximum": 100, "default": 90},
-            },
-            "required": ["statement"],
-        },
-    },
+        required=["statement"],
+    ),
 ]
+
+# Old argument names, still accepted and read by the handlers below, and named as deprecated in
+# each tool's description (declaring them as properties would break the schema token budget).
+# `agency` (old name of `internal`) works on every tool and is named once, on bridge_context.
+_ALIASES: dict[str, tuple[str, ...]] = {
+    "bridge_context_pull": ("repository",),
+    "bridge_seam": ("at", "createdAt", "occurred_at"),
+    "bridge_decide": ("advisory", "recipients", "flows", "append_additional_info"),
+    "bridge_job": ("prompt", "title"),
+}
+_COMMON_ALIASES: tuple[str, ...] = ("agency",)
+
+
+for _t in MCP_TOOLS:
+    if _t["name"] in _ALIASES:
+        _t["description"] += " Deprecated: " + ", ".join(_ALIASES[_t["name"]]) + "."
+    elif _t["name"] == "bridge_context":
+        _t["description"] += " Deprecated: agency (any tool)."
+
+_TOOL_ARGS: dict[str, frozenset[str]] = {
+    t["name"]: frozenset(t["inputSchema"]["properties"]) | frozenset(_ALIASES.get(t["name"], ())) | frozenset(_COMMON_ALIASES)
+    for t in MCP_TOOLS
+}
+
+_TOOL_ACTIONS: dict[str, tuple[str, ...]] = {
+    t["name"]: tuple(t["inputSchema"]["properties"]["action"]["enum"])
+    for t in MCP_TOOLS
+    if "action" in t["inputSchema"]["properties"]
+}
 
 
 class _StringBuffer:
@@ -293,8 +326,8 @@ class _StringBuffer:
 
 def build_context_snapshot(config: BridgeConfig, client: BridgeClient) -> dict[str, Any]:
     """Assemble the unified bridge://context payload."""
-    runtime = detect_runtime_context(cwd=config.workspace_root)
-    branch = detect_git_branch(cwd=config.workspace_root)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
+    branch = detect_git_branch(cwd=config.workspace_root, env=config.env)
     branch_state = get_branch_state(config, branch=branch)
     local_claims = load_local_claims(config)
     spool_entries = client.read_spool()
@@ -546,10 +579,41 @@ def call_mcp_tool_handler(
 ) -> dict[str, Any]:
     """Execute one of the 8 consolidated MCP tools and return an MCP CallToolResult dict."""
     args_dict = dict(arguments or {})
+    known_args = _TOOL_ARGS.get(name)
+    unknown = sorted(k for k in args_dict if known_args is not None and k not in known_args)
+    if unknown:
+        # An undeclared key used to be dropped without a word, so a typo or an old name the
+        # handler no longer reads silently did nothing.
+        return _tool_error(
+            {
+                "ok": False,
+                "error": "UNKNOWN_ARGUMENT",
+                "arguments": unknown,
+                "message": f"{name} does not take {', '.join(unknown)}.",
+            },
+            config,
+        )
     if args_dict.get("internal") or args_dict.get("agency"):
         config = config.for_agency()
         client = BridgeClient(config, agent_id=client.agent_id, transport=client._transport, env=config.env)
     buf = _StringBuffer()
+
+    allowed_actions = _TOOL_ACTIONS.get(name)
+    if allowed_actions is not None and args_dict.get("action") not in (None, ""):
+        requested = str(args_dict.get("action")).strip().lower()
+        if requested not in allowed_actions:
+            # An unknown action used to fall through to `list` (or `log`), so `action:"show"`
+            # quietly returned a list.
+            return _tool_error(
+                {
+                    "ok": False,
+                    "error": "UNKNOWN_ACTION",
+                    "action": requested,
+                    "allowed": list(allowed_actions),
+                    "message": f"{name} has no action '{requested}'. Use one of: {', '.join(allowed_actions)}.",
+                },
+                config,
+            )
 
     if name == "bridge_context":
         if args_dict.get("user"):
@@ -600,15 +664,40 @@ def call_mcp_tool_handler(
     elif name == "bridge_seam":
         if args_dict.get("user"):
             from dataclasses import replace as dc_replace
+
+            from .commands.auth import fetch_server_roster
             from .config import resolve_user_identity
 
-            resolved_u = resolve_user_identity(str(args_dict["user"]))
+            raw_user = str(args_dict["user"]).strip()
+            roster = dict(config.team_roster)
+            if "@" not in raw_user and raw_user.lower() not in roster:
+                # Not in the local roster (which may be a hand-written teamRoster): ask the
+                # server for the org's roster, as tasks --assignee does, before the emailDomain
+                # guess.
+                roster = {**fetch_server_roster(config, client), **roster}
+            resolved_u = resolve_user_identity(raw_user, roster=roster, email_domain=config.email_domain)
+            if not resolved_u["email"]:
+                # Seams are credited by email: keeping the old email under the new name would
+                # credit the machine's default teammate with someone else's work.
+                return _tool_error(
+                    {
+                        "ok": False,
+                        "error": "USER_NOT_RESOLVED",
+                        "user": raw_user,
+                        "message": (
+                            f"No email for teammate '{raw_user}': not in the roster and no emailDomain is set. "
+                            "Pass an email address, or see 'brg user --roster'."
+                        ),
+                    },
+                    config,
+                )
             config = dc_replace(
                 config,
-                user_email=resolved_u["email"] or config.user_email,
+                user_email=resolved_u["email"],
                 user_name=resolved_u["name"] or config.user_name,
                 user_alias=resolved_u["alias"] or config.user_alias,
             )
+            client = BridgeClient(config, agent_id=client.agent_id, timeout=client.timeout, transport=client._transport, env=client._env)
         action = str(args_dict.get("action") or "log").lower()
         if action == "list":
             raw_hist = args_dict.get("historical")
@@ -619,16 +708,11 @@ def call_mcp_tool_handler(
                 task=args_dict.get("task_id"),
                 project=args_dict.get("project"),
                 historical_filter=hist_filter,
-                limit=args_dict.get("limit", 20),
+                limit=args_dict.get("limit") or 20,
             )
             code = handle_seam_list(ns, config, client, force_json=True, stdout_stream=buf)
         elif action == "edit":
-            raw_edit_ts = (
-                args_dict.get("created_at")
-                or args_dict.get("at")
-                or args_dict.get("createdAt")
-                or args_dict.get("occurred_at")
-            )
+            raw_edit_ts = _created_at(args_dict)
             ns = argparse.Namespace(
                 seam_id=args_dict.get("seam_id") or "last",
                 summary=args_dict.get("summary"),
@@ -645,12 +729,7 @@ def call_mcp_tool_handler(
             ns = argparse.Namespace(seam_id=args_dict.get("seam_id") or "last")
             code = handle_seam_retract(ns, config, client, force_json=True, stdout_stream=buf)
         else:
-            raw_log_ts = (
-                args_dict.get("created_at")
-                or args_dict.get("at")
-                or args_dict.get("createdAt")
-                or args_dict.get("occurred_at")
-            )
+            raw_log_ts = _created_at(args_dict)
             ns = argparse.Namespace(
                 tag=args_dict.get("tag") or "win",
                 summary=args_dict.get("summary") or "",
@@ -679,7 +758,7 @@ def call_mcp_tool_handler(
                 criteria=args_dict.get("criteria"),
                 to=args_dict.get("to") or args_dict.get("recipients"),
                 mode=args_dict.get("mode") or ("ADVISORY" if args_dict.get("advisory") else "BLOCKING"),
-                advisory=bool(args_dict.get("advisory", False)),
+                advisory=bool(args_dict.get("advisory", False)) and not args_dict.get("mode"),
                 scores=args_dict.get("scores"),
                 flow=args_dict.get("flow") or args_dict.get("flows"),
                 confidence=args_dict.get("confidence"),
@@ -704,7 +783,7 @@ def call_mcp_tool_handler(
                 caveats=args_dict.get("caveats"),
                 append_caveats=bool(args_dict.get("append_caveats", False)),
                 additional_info=args_dict.get("additional_info"),
-                append_info=bool(args_dict.get("append_additional_info", False)),
+                append_info=bool(args_dict.get("append_info", args_dict.get("append_additional_info", False))),
             )
             code = handle_decide_edit(ns, config, client, force_json=True, stdout_stream=buf)
         elif action == "annotate":
@@ -719,11 +798,23 @@ def call_mcp_tool_handler(
             )
             code = handle_decide_annotate(ns, config, client, force_json=True, stdout_stream=buf)
         elif action == "score":
+            # No defaults: a call that leaves a field out used to record a 5 on option 0, criterion 0.
+            missing = [f for f in ("decision_id", "option", "criterion", "score") if args_dict.get(f) in (None, "")]
+            if missing:
+                return _tool_error(
+                    {
+                        "ok": False,
+                        "error": "MISSING_ARGUMENT",
+                        "missing": missing,
+                        "message": f"bridge_decide score needs {', '.join(missing)}.",
+                    },
+                    config,
+                )
             ns = argparse.Namespace(
-                decision_id=args_dict.get("decision_id") or "",
-                option=args_dict.get("option") or "0",
-                criterion=args_dict.get("criterion") or "0",
-                score=args_dict.get("score") or 5,
+                decision_id=str(args_dict["decision_id"]),
+                option=str(args_dict["option"]),
+                criterion=str(args_dict["criterion"]),
+                score=args_dict["score"],
                 rationale=args_dict.get("rationale"),
                 weight=args_dict.get("weight"),
             )
@@ -813,7 +904,12 @@ def call_mcp_tool_handler(
         if action == "dispatch":
             ns = argparse.Namespace(
                 task_id=args_dict.get("task_id") or args_dict.get("job_id"),
-                goal=args_dict.get("prompt") or args_dict.get("notes") or args_dict.get("title"),
+                goal=(
+                    args_dict.get("goal")
+                    or args_dict.get("prompt")
+                    or args_dict.get("notes")
+                    or args_dict.get("title")
+                ),
                 capsule=args_dict.get("capsule_id"),
                 frozen_globs=args_dict.get("globs") or "prisma/migrations/**",
                 verify_cmd=args_dict.get("verify_cmd") or "npm test",
@@ -869,7 +965,10 @@ def call_mcp_tool_handler(
     else:
         raise ValueError(f"Unknown tool: {name}")
 
+    if not isinstance(result_data, dict):
+        result_data = {"ok": code in (0, 4), "result": result_data}
     result_data["exitCode"] = code
+    _stamp_binding(result_data, config)
     is_error = code not in (0, 4)
     return {
         "content": [
@@ -882,17 +981,180 @@ def call_mcp_tool_handler(
     }
 
 
+def _created_at(args_dict: Mapping[str, Any]) -> Any:
+    """`created_at`, or one of its deprecated names (`at`, `createdAt`, `occurred_at`)."""
+    for key in ("created_at", "at", "createdAt", "occurred_at"):
+        if args_dict.get(key):
+            return args_dict[key]
+    return None
+
+
+def _stamp_binding(result_data: dict[str, Any], config: BridgeConfig) -> None:
+    """Say which org, config file and server a tool call used (it can differ per call)."""
+    result_data.setdefault("organizationId", config.organization_id)
+    result_data["configPath"] = str(config.config_path) if config.config_path else None
+    result_data.setdefault("apiUrl", config.api_url)
+
+
+def _tool_error(payload: dict[str, Any], config: BridgeConfig, code: int = 1) -> dict[str, Any]:
+    data = dict(payload)
+    data["exitCode"] = code
+    _stamp_binding(data, config)
+    return {
+        "content": [{"type": "text", "text": json.dumps(data, indent=2, default=str)}],
+        "isError": True,
+    }
+
+
+class McpSession:
+    """Resolves Bridge config for each MCP request instead of once at startup.
+
+    The folder for a call is, in order: the tool's `cwd` argument, the server's `--cwd`, the
+    CLAUDE_PROJECT_DIR the harness sets, then the process's working folder. The tool's `org`
+    argument may only name the folder's bound org or its agency org, and `cwd` must stay
+    inside the base folder. Because the config is read again on every call, a
+    `brg init` or a teammate switch (`bridge_context {user}`) made after startup applies to the
+    next call, and each result says which organizationId and configPath it used.
+    (MCP roots are not used: this server does not request or track them.)
+    """
+
+    def __init__(
+        self,
+        *,
+        cwd: Path | None = None,
+        env: Mapping[str, str] | None = None,
+        explicit_url: str | None = None,
+        explicit_api_key: str | None = None,
+        explicit_org: str | None = None,
+        explicit_agency_org: str | None = None,
+        explicit_repo: str | None = None,
+        explicit_user: str | None = None,
+        transport: Any = None,
+        agent_id: str | None = None,
+        internal: bool = False,
+    ) -> None:
+        self.cwd = Path(cwd).resolve() if cwd else None
+        self.env: Mapping[str, str] = env if env is not None else os.environ
+        self.explicit_url = explicit_url
+        self.explicit_api_key = explicit_api_key
+        self.explicit_org = explicit_org
+        self.explicit_agency_org = explicit_agency_org
+        self.explicit_repo = explicit_repo
+        self.explicit_user = explicit_user
+        self.transport = transport
+        self.agent_id = agent_id
+        self.internal = internal
+
+    @classmethod
+    def from_config(cls, config: BridgeConfig, client: BridgeClient | None = None) -> "McpSession":
+        """A session for a caller that resolved its config up front (tests, embedding).
+
+        The org, URL, repository, agency org, a flag-given user and the internal (agency) target
+        are carried as explicit fields, so the session does not quietly fall back to whatever the
+        folder or saved login says. The org and agency org are carried only for a work-bound
+        config: either one would bind the folder, and a LOCAL config must stay LOCAL.
+        """
+        return cls(
+            cwd=config.workspace_root,
+            env=config.env,
+            explicit_url=config.api_url or None,
+            explicit_api_key=config.api_key if config.auth_source == "flag" else None,
+            explicit_org=config.organization_id if config.work_bound else None,
+            explicit_agency_org=config.agency_organization_id if config.work_bound else None,
+            explicit_repo=config.repository,
+            explicit_user=(config.user_email or config.user_alias) if config.user_source == "flag" else None,
+            transport=client._transport if client is not None else None,
+            agent_id=client.agent_id if client is not None else None,
+            internal=bool(config.is_internal_target),
+        )
+
+    def base_cwd(self) -> Path:
+        if self.cwd is not None:
+            return self.cwd
+        project_dir = str(self.env.get("CLAUDE_PROJECT_DIR", "") or "").strip()
+        if project_dir and Path(project_dir).expanduser().is_dir():
+            return Path(project_dir).expanduser().resolve()
+        return Path.cwd().resolve()
+
+    def resolve(self, tool_args: Mapping[str, Any] | None = None) -> tuple[BridgeConfig, BridgeClient]:
+        args = tool_args or {}
+        base = self.base_cwd()
+        raw_cwd = str(args.get("cwd") or "").strip()
+        work_dir = base
+        if raw_cwd:
+            candidate = Path(raw_cwd).expanduser()
+            work_dir = (candidate if candidate.is_absolute() else base / candidate).resolve()
+            # Privacy: a tool call may only pick a folder inside the server's own base folder.
+            # The check runs on the resolved path, so a symlink cannot point outside it.
+            if not work_dir.is_relative_to(base.resolve()):
+                raise McpArgumentError(
+                    {
+                        "ok": False,
+                        "error": "CWD_NOT_ALLOWED",
+                        "cwd": raw_cwd,
+                        "message": f"cwd must be inside this session's folder ({base}).",
+                    }
+                )
+            if not work_dir.is_dir():
+                raise McpArgumentError(
+                    {"ok": False, "error": "CWD_NOT_FOUND", "cwd": raw_cwd, "message": f"No folder at '{work_dir}'."}
+                )
+        cfg = resolve_config(
+            cwd=work_dir,
+            env=self.env,
+            explicit_org=self.explicit_org,
+            explicit_agency_org=self.explicit_agency_org,
+            explicit_url=self.explicit_url,
+            explicit_repo=self.explicit_repo,
+            explicit_api_key=self.explicit_api_key,
+            explicit_user=self.explicit_user,
+        )
+        # Privacy: the per-call `org` only picks between the folder's own org and its agency org.
+        # It never binds a LOCAL folder and never pulls another org's saved key.
+        raw_org = str(args.get("org") or "").strip()
+        if raw_org:
+            if cfg.work_bound and raw_org == (cfg.organization_id or ""):
+                pass
+            elif cfg.work_bound and raw_org == (cfg.agency_organization_id or ""):
+                cfg = cfg.for_agency()
+            else:
+                raise McpArgumentError(
+                    {
+                        "ok": False,
+                        "error": "ORG_NOT_ALLOWED",
+                        "org": raw_org,
+                        "message": "org must be this folder's bound org or its agency org.",
+                    }
+                )
+        if self.internal and not cfg.is_internal_target:
+            cfg = cfg.for_agency()
+        agent_id = self.agent_id or detect_runtime_context(
+            cwd=cfg.workspace_root, env=cfg.env, api_key=cfg.api_key
+        )["agentId"]
+        return cfg, BridgeClient(cfg, agent_id=agent_id, transport=self.transport, env=self.env)
+
+
+class McpArgumentError(Exception):
+    def __init__(self, payload: dict[str, Any]) -> None:
+        super().__init__(str(payload.get("message") or payload.get("error")))
+        self.payload = payload
+
+
 def handle_jsonrpc_message(
     message: Mapping[str, Any],
     *,
     config: BridgeConfig | None = None,
     client: BridgeClient | None = None,
     cwd: Path | None = None,
+    session: McpSession | None = None,
 ) -> dict[str, Any] | None:
-    """Process a single JSON-RPC 2.0 request/notification dict and return the response dict (or None for notifications)."""
-    cfg = config or resolve_config(cwd=cwd)
-    runtime = detect_runtime_context(cwd=cfg.workspace_root)
-    cli = client or BridgeClient(cfg, agent_id=runtime["agentId"])
+    """Process a single JSON-RPC 2.0 request/notification dict and return the response dict (or None for notifications).
+
+    Config is resolved for each request (see McpSession). A `config` passed in only seeds the
+    session's folder, env and transport; it is not reused as-is.
+    """
+    if session is None:
+        session = McpSession.from_config(config, client) if config is not None else McpSession(cwd=cwd)
 
     method = str(message.get("method") or "")
     msg_id = message.get("id")
@@ -922,19 +1184,29 @@ def handle_jsonrpc_message(
             result = {"resources": MCP_RESOURCES}
         elif method == "resources/read":
             uri = str(params.get("uri") or "")
+            cfg, cli = session.resolve()
             result = read_mcp_resource(uri, cfg, cli)
         elif method == "prompts/list":
             result = {"prompts": MCP_PROMPTS}
         elif method == "prompts/get":
             name = str(params.get("name") or "")
             prompt_args = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
+            cfg, cli = session.resolve()
             result = get_mcp_prompt(name, prompt_args, cfg, cli)
         elif method == "tools/list":
             result = {"tools": MCP_TOOLS}
         elif method == "tools/call":
             tool_name = str(params.get("name") or "")
             tool_args = params.get("arguments") if isinstance(params.get("arguments"), Mapping) else {}
-            result = call_mcp_tool_handler(tool_name, tool_args, cfg, cli)
+            try:
+                cfg, cli = session.resolve(tool_args)
+            except McpArgumentError as arg_err:
+                result = {
+                    "content": [{"type": "text", "text": json.dumps({**arg_err.payload, "exitCode": 1}, indent=2)}],
+                    "isError": True,
+                }
+            else:
+                result = call_mcp_tool_handler(tool_name, tool_args, cfg, cli)
         else:
             return {
                 "jsonrpc": "2.0",
@@ -967,10 +1239,13 @@ def run_stdio_server(
     stdout_stream: Any = None,
     config: BridgeConfig | None = None,
     client: BridgeClient | None = None,
+    session: McpSession | None = None,
 ) -> int:
     """Run the JSON-RPC 2.0 MCP server over newline-delimited stdio."""
     in_stream = stdin_stream if stdin_stream is not None else sys.stdin
     out_stream = stdout_stream if stdout_stream is not None else sys.stdout
+    if session is None:
+        session = McpSession.from_config(config, client) if config is not None else McpSession()
 
     for raw_line in in_stream:
         line = str(raw_line).strip()
@@ -989,7 +1264,7 @@ def run_stdio_server(
             continue
 
         if isinstance(msg, dict):
-            resp = handle_jsonrpc_message(msg, config=config, client=client)
+            resp = handle_jsonrpc_message(msg, session=session)
             if resp is not None:
                 out_stream.write(json.dumps(resp) + "\n")
                 out_stream.flush()
@@ -1004,13 +1279,12 @@ def main() -> None:
     parser.add_argument("--api-key", dest="api_key", default=None)
     parser.add_argument("--cwd", dest="cwd", default=None)
     known, _ = parser.parse_known_args()
-    cwd_path = Path(known.cwd).resolve() if known.cwd else None
-    cfg = resolve_config(
-        cwd=cwd_path,
+    session = McpSession(
+        cwd=Path(known.cwd).resolve() if known.cwd else None,
         explicit_url=known.url,
         explicit_api_key=known.api_key,
     )
-    sys.exit(run_stdio_server(config=cfg))
+    sys.exit(run_stdio_server(session=session))
 
 
 if __name__ == "__main__":

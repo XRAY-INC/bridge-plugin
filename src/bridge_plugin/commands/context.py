@@ -307,7 +307,7 @@ def handle_context(
         )
         return resp.exit_code
 
-    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env)
+    runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     branch = detect_git_branch(cwd=config.workspace_root, env=config.env)
     branch_state = get_branch_state(config, branch=branch)
     local_claims = load_local_claims(config)

@@ -21,6 +21,7 @@ from ..runtime import (
     detect_git_commit_sha,
     detect_runtime_context,
     emit_output,
+    format_response_error,
     format_table,
     resolve_stdin_or_arg,
 )
@@ -155,6 +156,7 @@ def handle_seam_log(
         cwd=config.workspace_root,
         env=config.env,
         explicit_agent=getattr(args, "agent", None),
+        api_key=config.api_key,
     )
     branch = (
         getattr(args, "branch", None)
@@ -292,6 +294,7 @@ def handle_seam_log(
         "historical": historical,
         **({"createdAt": normalized_created_at} if normalized_created_at else {}),
         "statusBar": sb_line,
+        "apiUrl": config.api_url,
     }
     if mirrored_to_agency and config.agency_organization_id:
         out_payload["mirroredToAgencyOrg"] = config.agency_organization_id
@@ -323,6 +326,25 @@ def handle_seam_log(
     return resp.exit_code
 
 
+SEAM_LIST_SERVER_MAX = 100
+# How many pages a bare `--repo name` filter may fetch while looking for `--limit` matches.
+SEAM_LIST_MAX_PAGES = 5
+
+
+def _next_cursor(data: Any) -> str | None:
+    cursor = data.get("nextCursor") if isinstance(data, dict) else None
+    return str(cursor) if cursor else None
+
+
+def _repo_matches(repository: Any, want: str) -> bool:
+    """The tasks/decide repository rule: equal, or ending in `/<want>`, ignoring case."""
+    repo = str(repository or "").strip().lower()
+    want = want.strip().lower()
+    if not repo or not want:
+        return False
+    return repo == want or repo.endswith(f"/{want}") or want.endswith(f"/{repo}")
+
+
 def handle_seam_list(
     args: Any,
     config: BridgeConfig,
@@ -331,12 +353,17 @@ def handle_seam_list(
     force_json: bool = False,
     stdout_stream: Any = None,
 ) -> int:
-    """List recent seams from /api/v1/fleet/seam."""
+    """List recent seams from /api/v1/fleet/seam.
+
+    Org-wide by default (the folder's repository is not a filter: from a scratch folder that
+    matched nothing). `--repo` matches the way tasks and decide do, lowercase with a
+    `owner/name` suffix match, so it is applied here: the server's own `repository` filter is an
+    exact match. An exact `owner/name` is sent to the server as `repository`; a bare name is
+    matched here over pages fetched at the server's cap of 100, cut to `--limit` after the
+    filter, so a repo filter does not leave a short page.
+    """
     params: dict[str, Any] = {}
-    if getattr(args, "repo", None):
-        params["repository"] = args.repo
-    elif config.repository:
-        params["repository"] = config.repository
+    repo_filter = str(getattr(args, "repo", None) or "").strip().lower()
     if getattr(args, "tag", None):
         params["tag"] = str(args.tag).upper()
     if getattr(args, "task", None):
@@ -345,11 +372,51 @@ def handle_seam_list(
         params["project"] = args.project
     if getattr(args, "historical_filter", None) in ("true", "false"):
         params["historical"] = args.historical_filter
-    if getattr(args, "limit", None):
-        params["limit"] = int(args.limit)
+    limit = int(args.limit) if getattr(args, "limit", None) else None
+    raw_repo = str(getattr(args, "repo", None) or "").strip()
+    exact_repo = bool(re.fullmatch(r"[^/\s]+/[^/\s]+", raw_repo))
+    if exact_repo:
+        # A full owner/name: let the server filter (its match is exact), so paging is not an issue.
+        params["repository"] = raw_repo
+    if repo_filter and not exact_repo:
+        # A bare name ("web-app") must match owner/web-app too, which the server can't do, so
+        # pages are fetched at the server's cap and filtered here.
+        params["limit"] = SEAM_LIST_SERVER_MAX
+    elif limit:
+        params["limit"] = limit
 
     resp = client.request("GET", "/api/v1/fleet/seam", params=params)
     seams = resp.data.get("seams", []) if isinstance(resp.data.get("seams"), list) else []
+    if repo_filter and not exact_repo:
+        matched = [s for s in seams if isinstance(s, dict) and _repo_matches(s.get("repository"), repo_filter)]
+        last_page, pages = seams, 1
+        # Page until `limit` matches are found or the pages run out (at most SEAM_LIST_MAX_PAGES).
+        # Bridge follows a `nextCursor` when it returns one; today it returns none, so one page
+        # at the cap is all that is searched and the result says so.
+        cursor = _next_cursor(resp.data)
+        while resp.ok and cursor and pages < SEAM_LIST_MAX_PAGES and (not limit or len(matched) < limit):
+            page = client.request("GET", "/api/v1/fleet/seam", params={**params, "cursor": cursor})
+            if not page.ok:
+                break
+            last_page = page.data.get("seams", []) if isinstance(page.data.get("seams"), list) else []
+            matched.extend(
+                s for s in last_page if isinstance(s, dict) and _repo_matches(s.get("repository"), repo_filter)
+            )
+            pages += 1
+            cursor = _next_cursor(page.data)
+        more_unsearched = bool(cursor) or (pages == 1 and len(last_page) >= SEAM_LIST_SERVER_MAX)
+        seams = matched[:limit] if limit else matched
+        if isinstance(resp.data, dict) and isinstance(resp.data.get("seams"), list):
+            resp.data["seams"] = seams
+            resp.data.pop("nextCursor", None)
+            if isinstance(resp.data.get("count"), int):
+                resp.data["count"] = len(seams)
+            if more_unsearched and (not limit or len(seams) < limit):
+                resp.data["truncated"] = True
+                resp.data["note"] = (
+                    f"Searched the org's newest {pages * SEAM_LIST_SERVER_MAX} seams only; "
+                    "pass --repo owner/name to have Bridge filter all of them."
+                )
     rows = [
         [
             s.get("id", ""),
@@ -362,7 +429,11 @@ def handle_seam_list(
         for s in seams
         if isinstance(s, dict)
     ]
-    table = format_table(["ID", "TAG", "REPO", "BRANCH", "TASK", "SUMMARY"], rows)
+    table = (
+        format_table(["ID", "TAG", "REPO", "BRANCH", "TASK", "SUMMARY"], rows)
+        if resp.ok
+        else format_response_error(resp.data, resp.error)
+    )
     emit_output(resp.data, table, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
 

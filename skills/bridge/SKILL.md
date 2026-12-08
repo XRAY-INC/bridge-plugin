@@ -23,8 +23,8 @@ When invoking `bridge` or `brg` from a non-TTY subprocess, `stdout` is guarantee
 | Exit Code | Meaning | Required Agent Action |
 | :--- | :--- | :--- |
 | `0` | **Success** | Parse JSON response on `stdout` and continue. |
-| `1` | **API / Validation Error** | Inspect `error` field in JSON output and self-correct arguments. |
-| `2` | **Concurrency / Governance Block** | **STOP IMMEDIATELY.** Either another agent holds an overlapping scope lease (`LEASE_CONFLICT`) or the active task is blocked by an open `Decision` (`BLOCKED_ON_DECISION`). Do not bypass. |
+| `1` | **API / Validation / Usage Error** | Inspect `error` field in JSON output and self-correct arguments. A mistyped flag or missing argument is `USAGE_ERROR` (exit 1, JSON on `stdout`), never a block. |
+| `2` | **Concurrency / Governance Block** | **STOP IMMEDIATELY.** Either another agent holds an overlapping scope lease (`LEASE_CONFLICT`) or the active task is blocked by an open `Decision` (`BLOCKED_ON_DECISION`). Do not bypass. Exit 2 means only these two things. |
 | `3` | **Auth / Config Missing** | Run `bridge status` or prompt user to configure `BRIDGE_API_KEY` / run `bridge init`. |
 | `4` | **Offline Spooled** | Mutation was safely queued to `.bridge/spool.jsonl` with a deterministic `idempotencyKey`. Proceed normally; run `bridge seam flush` when connectivity resumes. |
 
@@ -106,12 +106,13 @@ brg handoff "Completed PKCE flow; ready for staging review"
   - `bridge://context` — Repo binding, branch state, active leases, open decisions, cached `customInstructions`, and scratchpad notes.
   - `bridge://decisions/open` — Open decision cards with weighted rankings.
   - `bridge://tasks/active` — Active workspace tasks and queued agent jobs.
+- **Per-call binding:** every tool takes optional `cwd` (a folder inside the server's base folder: its `--cwd`, else `CLAUDE_PROJECT_DIR`, else its working folder; anything outside, symlinks included, returns `CWD_NOT_ALLOWED`) and `org` (only the folder's bound org or its agency org, else `ORG_NOT_ALLOWED`; it never binds a LOCAL folder). Config, key and teammate are re-read on every call, so `brg init` or a teammate switch takes effect on the next call. Every result carries the `organizationId`, `configPath` and `apiUrl` it used. An unknown `action` returns `UNKNOWN_ACTION`; an undeclared argument returns `UNKNOWN_ARGUMENT` (old names listed as deprecated in a tool's description still work).
 - **Tools (`tools/call`):**
-  - `bridge_context`: Local status + scratchpad read/write.
+  - `bridge_context`: Local status + scratchpad read/write; `user` (with optional `email`, `name`, `session`) switches the teammate for later calls.
   - `bridge_context_pull`: Broad 7-day org context (`days`, `team`, `repo`) + session-reloaded `customInstructions` from `GET /api/v1/fleet/context`.
   - `bridge_brief_latest`: Latest `ORG` and `TEAM` Morning Briefs + 72-hour `Correction`s from `GET /api/v1/briefs`.
-  - `bridge_seam`: `action: "log" | "edit" | "retract" | "list"`; `tag: "win" | "decision" | "friction" | "handoff"`.
-  - `bridge_decide`: `action: "list" | "propose" | "edit" | "annotate" | "score" | "resolve" | "status"`. Unknown actions fall back to `list`.
+  - `bridge_seam`: `action: "log" | "edit" | "retract" | "list"`; `tag: "win" | "decision" | "friction" | "handoff"`. `list` is org-wide unless `repo` is set. `user` must resolve to an email (roster or `emailDomain`), else `USER_NOT_RESOLVED`.
+  - `bridge_decide`: `action: "list" | "propose" | "edit" | "annotate" | "score" | "resolve" | "status"`. `score` needs `decision_id`, `option`, `criterion` and `score` (else `MISSING_ARGUMENT`).
   - `bridge_scope`: `action: "claim" | "release" | "list" | "freeze" | "unfreeze" | "savepoint" | "undo"`.
   - `bridge_job`: `action: "list" | "dispatch" | "claim" | "complete" | "capsule"`.
   - `bridge_fact`: Direct bounded `<=280 char` fact ingestion for two-sided task reconciliation.

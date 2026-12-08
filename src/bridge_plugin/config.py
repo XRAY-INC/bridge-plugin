@@ -52,6 +52,9 @@ def normalize_team_roster(raw_roster: Any) -> dict[str, dict[str, str]]:
                 alias = str(val.get("alias") or val.get("handle") or alias_key).strip().lower()
                 name = str(val.get("name") or alias.replace(".", " ").replace("-", " ").title()).strip()
                 entry = {"alias": alias, "name": name, "email": email}
+                membership_id = str(val.get("membershipId") or "").strip()
+                if membership_id:
+                    entry["membershipId"] = membership_id
                 roster_map[alias_key] = entry
                 roster_map[alias] = entry
                 if email and "@" in email:
@@ -69,6 +72,9 @@ def normalize_team_roster(raw_roster: Any) -> dict[str, dict[str, str]]:
                 continue
             name = str(item.get("name") or alias.replace(".", " ").replace("-", " ").title()).strip()
             entry = {"alias": alias, "name": name, "email": email}
+            membership_id = str(item.get("membershipId") or "").strip()
+            if membership_id:
+                entry["membershipId"] = membership_id
             roster_map[alias] = entry
             if local_part:
                 roster_map.setdefault(local_part, entry)
@@ -612,16 +618,44 @@ def save_user_identity_credentials(
     return cred_path
 
 
+def _session_user_candidates(workspace_root: Path) -> list[Path]:
+    """Where a session identity may live: the repo's git dir first, then .bridge/."""
+    paths: list[Path] = []
+    git_dir, _ = resolve_git_dirs(workspace_root)
+    if git_dir is not None:
+        paths.append(git_dir / "bridge" / "session_user.json")
+    paths.append(workspace_root / ".bridge" / "session_user.json")
+    return paths
+
+
+def session_user_write_path(workspace_root: Path) -> Path:
+    """Where `brg user --session` writes, so a teammate's email is never committed.
+
+    `.bridge/session_user.json` only when git already ignores it (or the folder is not a git
+    repo); otherwise the repo's git dir (`.git/bridge/`), which git never commits. Identity calls
+    never edit .gitignore.
+    """
+    bridge_path = workspace_root / ".bridge" / "session_user.json"
+    git_dir, _ = resolve_git_dirs(workspace_root)
+    if git_dir is None:
+        return bridge_path
+    ignored = _run_git(["check-ignore", "-q", ".bridge/session_user.json"], cwd=workspace_root)
+    if ignored is not None:
+        return bridge_path
+    return git_dir / "bridge" / "session_user.json"
+
+
 def load_session_user(workspace_root: Path) -> dict[str, Any]:
-    """Load session-scoped teammate identity from .bridge/session_user.json."""
-    path = workspace_root / ".bridge" / "session_user.json"
-    if not path.is_file():
-        return {}
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    """Load session-scoped teammate identity (git dir, else .bridge/session_user.json)."""
+    for path in _session_user_candidates(workspace_root):
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+    return {}
 
 
 def save_session_user(
@@ -632,14 +666,16 @@ def save_session_user(
     user_alias: str | None = None,
     clear: bool = False,
 ) -> Path:
-    """Save or clear session-scoped teammate identity in .bridge/session_user.json."""
-    bridge_dir = workspace_root / ".bridge"
-    path = bridge_dir / "session_user.json"
+    """Save or clear session-scoped teammate identity (see session_user_write_path)."""
     if clear:
-        if path.is_file():
-            path.unlink()
-        return path
-    bridge_dir.mkdir(parents=True, exist_ok=True)
+        removed = workspace_root / ".bridge" / "session_user.json"
+        for candidate in _session_user_candidates(workspace_root):
+            if candidate.is_file():
+                candidate.unlink()
+                removed = candidate
+        return removed
+    path = session_user_write_path(workspace_root)
+    path.parent.mkdir(parents=True, exist_ok=True)
     payload: dict[str, Any] = {
         "userEmail": (user_email or "").strip() or None,
         "userName": (user_name or "").strip() or None,
@@ -647,6 +683,13 @@ def save_session_user(
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    # A stale .bridge/ copy would be shadowed anyway; remove it so nothing is left to commit.
+    for candidate in _session_user_candidates(workspace_root):
+        if candidate != path and candidate.is_file():
+            try:
+                candidate.unlink()
+            except OSError:
+                pass
     return path
 
 
@@ -902,6 +945,32 @@ def update_project_config_fields(
     target_path.parent.mkdir(parents=True, exist_ok=True)
     target_path.write_text(json.dumps(merged, indent=2) + "\n", encoding="utf-8")
     return target_path
+
+
+def hydrate_worktree_config(config: "BridgeConfig", worktree_path: Path) -> Path | None:
+    """Copy the bound project config into a new linked worktree at the same relative path.
+
+    Discovery stops at the worktree's own `.git`, so the copy must sit where
+    `find_project_config_file` looks (`.bridge/bridge.json`, not `<wt>/bridge.json`). A config the
+    worktree already has (committed) is left alone.
+    """
+    src = config.config_path
+    if src is None or not src.is_file() or not worktree_path.is_dir():
+        return None
+    try:
+        rel = src.resolve().relative_to(config.workspace_root.resolve())
+    except ValueError:
+        rel = Path(CANONICAL_PROJECT_CONFIG_RELPATH)
+    if str(rel) not in PROJECT_CONFIG_FILENAMES:
+        rel = Path(CANONICAL_PROJECT_CONFIG_RELPATH)
+    dst = worktree_path / rel
+    if dst.exists():
+        return dst
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    from .runtime import copy_file_safe
+
+    copy_file_safe(src, dst)
+    return dst
 
 
 def find_project_config_file(start_dir: Path | None = None) -> Path | None:
@@ -1267,6 +1336,7 @@ def resolve_config(
     api_url = (
         explicit_url
         or environ.get("BRIDGE_API_URL")
+        or environ.get("BRIDGE_URL")
         or environ.get("WORKSPACE_API_URL")
         or file_data.get("apiUrl")
         or creds.get("apiUrl")

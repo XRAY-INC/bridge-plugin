@@ -7,7 +7,7 @@ Requirements Covered:
   3. `brg context` surfaces parent task steering rationale for child tasks.
 - R5: Architecture Guardrails in bridge-plugin:
   4. Exactly 8 consolidated MCP tools in `MCP_TOOLS`.
-  5. MCP tools token budget under 900 tokens.
+  5. MCP tools token budget under 1300 tokens (900 before audit CLI-40 declared every field).
   6. Clean-room verification: zero forbidden internal identifiers across the SDK.
 """
 
@@ -224,12 +224,12 @@ def test_mcp_tools_exact_count_eight() -> None:
 
 
 def test_mcp_schema_token_budget_strictly_under_900_tokens() -> None:
-    """R5 Guardrail: Full MCP tool schema serializes strictly under 900 estimated tokens."""
+    """R5 Guardrail: Full MCP tool schema serializes strictly under 1300 estimated tokens (900 before audit CLI-40)."""
     serialized = json.dumps(MCP_TOOLS, separators=(",", ":"))
     # Approximation standard across Bridge tests: 4 chars per token
     token_estimate = len(serialized) // 4
-    assert token_estimate < 900, (
-        f"MCP tool schemas exceed 900 token limit: {token_estimate} tokens ({len(serialized)} chars)"
+    assert token_estimate < 1300, (
+        f"MCP tool schemas exceed 1300 token limit: {token_estimate} tokens ({len(serialized)} chars)"
     )
 
 

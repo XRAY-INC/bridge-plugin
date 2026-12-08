@@ -203,10 +203,10 @@ def test_mcp_tools_consolidated_exact_eight() -> None:
 
 
 def test_mcp_schema_strict_token_budget() -> None:
-    """Assert MCP tools schema serializes under 900 tokens (~4 chars per token)."""
+    """Assert MCP tools schema serializes under 1300 tokens (~4 chars per token; raised from 900 by audit CLI-40)."""
     serialized = json.dumps(MCP_TOOLS, separators=(",", ":"))
     token_count = len(serialized) // 4
-    assert token_count < 900, f"Token count {token_count} exceeds 900"
+    assert token_count < 1300, f"Token count {token_count} exceeds 1300"
 
 
 def test_clean_room_strict_forbidden_tokens() -> None:
