@@ -547,6 +547,11 @@ def build_parser() -> argparse.ArgumentParser:
     t_start_p.add_argument("--job", help="Associated agent job ID.")
     t_start_p.add_argument("--worktree", action="store_true", help="Create isolated git worktree.")
     t_start_p.add_argument("--no-checkout", action="store_true", help="Bind state without git checkout.")
+    t_start_p.add_argument(
+        "--reopen",
+        action="store_true",
+        help="Mark a DONE or verified task IN_PROGRESS again (by default a finished task is not reopened).",
+    )
     t_start_p.add_argument("--json", action="store_true", default=False)
 
     t_verify_p = tasks_sub.add_parser("verify", help="Ingest bounded <=280 char verification fact for two-sided task reconciliation.")
@@ -560,7 +565,14 @@ def build_parser() -> argparse.ArgumentParser:
     t_update_p.add_argument("task_id", help="Task ID.")
     t_update_p.add_argument("--status", help="New status (BACKLOG, TODO, IN_PROGRESS, BLOCKED_ON_DECISION, DONE, CANCELED).")
     t_update_p.add_argument("--parent", dest="parent_id", default=None, help="Parent task ID or external tracker reference.")
-    t_update_p.add_argument("--reason", help="Steering rationale or update note.")
+    t_update_p.add_argument(
+        "--reason",
+        help=(
+            "Update note, added to the task's context notes. On a task that is (or is being set) "
+            "BLOCKED_ON_DECISION it also becomes the block's rationale. An empty --reason \"\" sends "
+            "nothing: it never clears a saved rationale."
+        ),
+    )
     t_update_p.add_argument("--tier", help="Verification tier override.")
     t_update_p.add_argument("--json", action="store_true", default=False)
 

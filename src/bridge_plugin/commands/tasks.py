@@ -37,6 +37,44 @@ def _slugify(text: str, max_len: int = 36) -> str:
     return (cleaned[:max_len].rstrip("-")) or "work"
 
 
+# Verification tiers that mean the task is confirmed done (the server's `task.verified` tiers).
+_VERIFIED_TIERS = frozenset({"TIER1_READY", "TIER0_AUTO"})
+
+
+def _task_is_verified(task: dict[str, Any]) -> bool:
+    return str(task.get("verificationTier") or "").upper() in _VERIFIED_TIERS
+
+
+def _server_unreachable(status_code: int) -> bool:
+    """No answer (0), rate-limited (429) or a server-side failure (5xx): Bridge can't say now.
+
+    A 4xx such as 401, 403 or 404 is an answer, and the caller must stop on it.
+    """
+    return status_code == 0 or status_code == 429 or status_code >= 500
+
+
+def _run_git_steps(cwd: Path, attempts: list[list[str]]) -> str | None:
+    """Run each git command until one succeeds. None on success, else the first command's error."""
+    first_error: str | None = None
+    for cmd in attempts:
+        try:
+            res = subprocess.run(
+                cmd,
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+            )
+        except OSError as exc:
+            return str(exc)
+        if res.returncode == 0:
+            return None
+        if first_error is None:
+            first_error = (res.stderr or res.stdout or "").strip() or f"exit status {res.returncode}"
+    return first_error
+
+
 def _unbound_task_error(config: BridgeConfig) -> dict[str, Any] | None:
     """Refusal for an explicit task call from an unbound folder, saying how to make one.
 
@@ -262,7 +300,8 @@ def handle_tasks_create(
     task_id = task_obj.get("id") or resp.data.get("id")
     # The server returns the existing task, with `deduplicated: true`, when one with the same
     # title was created in the last 10 seconds: nothing new was created.
-    reused = bool(resp.ok and resp.data.get("deduplicated"))
+    # A spooled call's `deduplicated` means "already queued offline", not an existing task.
+    reused = bool(resp.ok and not resp.spooled and resp.data.get("deduplicated"))
     out = {
         **resp.data,
         "taskId": task_id,
@@ -284,6 +323,17 @@ def handle_tasks_create(
     human_lines.extend(f"Warning: {w}" for w in warnings)
     emit_output(out, human_lines, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
+
+
+def _current_task_status(client: BridgeClient, task_ref: str) -> str | None:
+    """The task's status on the board (matched by id or external id), or None if unknown."""
+    resp = client.request("GET", "/api/v1/tasks", require_auth=False)
+    if not resp.ok or not isinstance(resp.data.get("tasks"), list):
+        return None
+    for item in resp.data["tasks"]:
+        if isinstance(item, dict) and task_ref in (str(item.get("id") or ""), str(item.get("externalId") or "")):
+            return str(item.get("status") or "").upper() or None
+    return None
 
 
 def handle_tasks_update(
@@ -313,12 +363,22 @@ def handle_tasks_update(
     if parent_id is not None:
         body["parentTaskId"] = str(parent_id).strip() or None
         body["externalParentRef"] = str(parent_id).strip() or None
+    # An empty --reason sends nothing, so it can never clear a saved decisionRationale.
     reason = str(getattr(args, "reason", None) or "").strip()
     if reason:
         # A note joins the task's context-note history; it no longer overwrites the AI judge's
         # verification reasoning (aiJudgeReasoning) with each update.
-        body["contextNote"] = {"note": reason[:5000]}
-        if body.get("status") == "BLOCKED_ON_DECISION":
+        note: dict[str, Any] = {"note": reason[:5000]}
+        author = str(config.user_name or config.user_email or "").strip()
+        if author:
+            note["authorName"] = author
+        body["contextNote"] = note
+        blocked = body.get("status") == "BLOCKED_ON_DECISION" or (
+            "status" not in body
+            and config.is_authenticated
+            and _current_task_status(client, task_id) == "BLOCKED_ON_DECISION"
+        )
+        if blocked:
             # Why it is blocked: the server copies this onto the task's blocked children.
             body["decisionRationale"] = reason[:500]
     tier = getattr(args, "tier", None)
@@ -433,7 +493,7 @@ def handle_tasks_start(
     # still bound locally, and the result says the task was neither checked nor marked started.
     if config.is_authenticated and config.is_work_context:
         resp = client.request("GET", "/api/v1/tasks", require_auth=False)
-        if not resp.ok and resp.status_code not in (0, 503):
+        if not resp.ok and not _server_unreachable(resp.status_code):
             emit_output(
                 {**resp.data, "ok": False, "taskId": task_id},
                 f"Error looking up task {task_id}: {format_response_error(resp.data, resp.error)[len('Error: '):]}",
@@ -443,7 +503,8 @@ def handle_tasks_start(
             return resp.exit_code or EXIT_ERROR
         if not resp.ok:
             warnings.append(
-                f"Could not reach Bridge ({resp.error}): task {task_id} was not checked or marked IN_PROGRESS."
+                f"Bridge is unreachable or busy ({resp.error or f'HTTP {resp.status_code}'}): "
+                f"task {task_id} was not checked or marked IN_PROGRESS (bound on this machine only)."
             )
         if resp.ok and isinstance(resp.data.get("tasks"), list):
             server_checked = True
@@ -526,28 +587,28 @@ def handle_tasks_start(
         )
         return EXIT_CONCURRENCY_BLOCK
 
-    # Mark it started on the board before touching git, so a refusal leaves nothing half-done.
-    server_status_updated = False
-    if target_task is not None and task_status not in ("IN_PROGRESS",):
-        patch_body: dict[str, Any] = {
-            "taskId": str(target_task.get("id") or task_id),
-            "status": "IN_PROGRESS",
-        }
-        if config.organization_id:
-            patch_body["organizationId"] = config.organization_id
-        patch_resp = client.request("PATCH", "/api/v1/tasks", json_body=patch_body)
-        if not patch_resp.ok:
-            emit_output(
-                {**patch_resp.data, "ok": False, "taskId": task_id},
-                f"Error marking task {task_id} IN_PROGRESS: "
-                f"{format_response_error(patch_resp.data, patch_resp.error)[len('Error: '):]}",
-                force_json=force_json,
-                stdout_stream=stdout_stream,
-            )
-            return patch_resp.exit_code or EXIT_ERROR
-        server_status_updated = True
-        task_status = "IN_PROGRESS"
-    elif target_task is None and not warnings:
+    # Decide whether the board should move. Only a task that has not started yet is marked
+    # IN_PROGRESS: starting a branch for a finished (DONE or verified) task must not quietly reopen
+    # it on everyone's board. --reopen says that is what is wanted.
+    reopen = bool(getattr(args, "reopen", False))
+    should_patch = False
+    if target_task is not None:
+        finished = task_status == "DONE" or _task_is_verified(target_task)
+        if task_status == "IN_PROGRESS":
+            should_patch = False
+        elif finished:
+            should_patch = reopen
+            if not reopen:
+                state = "DONE" if task_status == "DONE" else f"verified ({target_task.get('verificationTier')})"
+                warnings.append(
+                    f"Task {task_id} is {state}; it was not reopened in Bridge. "
+                    "Pass --reopen to mark it IN_PROGRESS again."
+                )
+        else:
+            # BACKLOG, TODO or any other not-started status (blocked tasks were refused above, and
+            # the default list never returns canceled ones).
+            should_patch = True
+    elif not warnings:
         warnings.append(
             f"No API key or unbound folder: task {task_id} was not checked or marked IN_PROGRESS in Bridge "
             "(the branch is bound on this machine only)."
@@ -557,39 +618,69 @@ def handle_tasks_start(
     branch_name = getattr(args, "branch", None) or f"feat/{task_id}-{slug}"
     worktree_path: str | None = None
 
+    # Git first: a git failure then leaves the board untouched and nothing bound on this machine.
     git_dir = config.workspace_root / ".git"
     if git_dir.exists() and not getattr(args, "no_checkout", False):
         if getattr(args, "worktree", False):
             wt_dir = config.workspace_root / ".worktrees" / f"{task_id}-{slug}"
             wt_dir.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(
-                ["git", "worktree", "add", "-b", branch_name, str(wt_dir)],
-                cwd=str(config.workspace_root),
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=False,
+            git_err = _run_git_steps(
+                config.workspace_root,
+                [
+                    ["git", "worktree", "add", "-b", branch_name, str(wt_dir)],
+                    ["git", "worktree", "add", str(wt_dir), branch_name],
+                ],
             )
-            worktree_path = str(wt_dir)
-            hydrate_worktree_config(config, wt_dir)
+            if git_err is None:
+                worktree_path = str(wt_dir)
+                hydrate_worktree_config(config, wt_dir)
         else:
-            res = subprocess.run(
-                ["git", "checkout", "-b", branch_name],
-                cwd=str(config.workspace_root),
-                capture_output=True,
-                text=True,
-                errors="replace",
-                check=False,
-            )
-            if res.returncode != 0:
-                subprocess.run(
+            git_err = _run_git_steps(
+                config.workspace_root,
+                [
+                    ["git", "checkout", "-b", branch_name],
                     ["git", "checkout", branch_name],
-                    cwd=str(config.workspace_root),
-                    capture_output=True,
-                    text=True,
-                    errors="replace",
-                    check=False,
-                )
+                ],
+            )
+        if git_err is not None:
+            emit_output(
+                {
+                    "ok": False,
+                    "error": "GIT_FAILED",
+                    "taskId": task_id,
+                    "branch": branch_name,
+                    "gitError": git_err,
+                    "serverStatusUpdated": False,
+                    "message": f"git could not switch to '{branch_name}': {git_err}",
+                },
+                f"Error: git could not switch to '{branch_name}': {git_err}\n"
+                f"  Task {task_id} was not marked IN_PROGRESS and the branch was not bound.",
+                force_json=force_json,
+                stdout_stream=stdout_stream,
+            )
+            return EXIT_ERROR
+
+    server_status_updated = False
+    if should_patch and target_task is not None:
+        patch_body: dict[str, Any] = {
+            "taskId": str(target_task.get("id") or task_id),
+            "status": "IN_PROGRESS",
+        }
+        if config.organization_id:
+            patch_body["organizationId"] = config.organization_id
+        patch_resp = client.request("PATCH", "/api/v1/tasks", json_body=patch_body)
+        if not patch_resp.ok:
+            emit_output(
+                {**patch_resp.data, "ok": False, "taskId": task_id, "branch": branch_name},
+                f"Error marking task {task_id} IN_PROGRESS: "
+                f"{format_response_error(patch_resp.data, patch_resp.error)[len('Error: '):]}"
+                f" (branch '{branch_name}' was not bound)",
+                force_json=force_json,
+                stdout_stream=stdout_stream,
+            )
+            return patch_resp.exit_code or EXIT_ERROR
+        server_status_updated = True
+        task_status = "IN_PROGRESS"
 
     bound = bind_branch_state(
         config,

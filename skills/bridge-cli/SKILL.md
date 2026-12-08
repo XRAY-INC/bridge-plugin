@@ -108,7 +108,7 @@ brg status-bar --reset
 ```bash
 # List workspace tasks (`brg tasks` alone does the same; so do `brg decide`, `brg seam` and `brg jobs`)
 brg tasks list --status IN_PROGRESS --json
-brg tasks list --status CANCELED --json    # asks Bridge for canceled/archived tasks too
+brg tasks list --status CANCELED --json    # returns canceled tasks, including archived ones
 
 # Create a task filed under a project (defaults to the bound project) and assigned to a teammate (roster alias, email or 'me')
 brg tasks create "Add PKCE to OAuth login" --project "Web App" --assignee alice

@@ -388,12 +388,37 @@ OPEN_DECISIONS_PAGE = DECIDE_LIST_DEFAULT
 MCP_DECIDE_LIST_DEFAULT = DECIDE_LIST_DEFAULT
 
 
+def _decision_outside_repository(decision: Any, repository: str) -> bool:
+    """True when a card states a repository and it is not this one.
+
+    The server's rule (GET /api/v1/decide): the card's effective project, its own or its blocked
+    task's, has this repositoryFullName, or one ending in `/<repository>`. A card that carries no
+    repository fields at all says nothing either way and is kept.
+    """
+    if not isinstance(decision, dict):
+        return True
+    project = decision.get("project")
+    states_repo = "repositoryFullName" in decision or (
+        isinstance(project, dict) and "repositoryFullName" in project
+    ) or ("project" in decision and project is None)
+    if not states_repo:
+        return False
+    project_repo = project.get("repositoryFullName") if isinstance(project, dict) else None
+    repo = str(decision.get("repositoryFullName") or project_repo or "").lower()
+    want = repository.strip().lower()
+    return not (repo and (repo == want or repo.endswith(f"/{want}")))
+
+
 def _fetch_open_decisions(config: BridgeConfig, client: BridgeClient) -> Any:
     """Open decisions for the context gate, with an honest truncation flag.
 
     GET /api/v1/decide applies `repository` before it takes the page, so this asks the server for
     this repository's open cards directly. It asks for one more than it shows, so "more exist" is
     a fact rather than a guess.
+
+    An older server ignores `repository` and returns the org's newest page. Cards from other
+    repositories are dropped here, and since this repository's older cards may then be missing
+    from that page, the result is marked possibly truncated.
     """
     params: dict[str, Any] = {"status": "OPEN", "limit": min(OPEN_DECISIONS_PAGE + 1, DECIDE_LIST_MAX)}
     if config.repository:
@@ -405,13 +430,26 @@ def _fetch_open_decisions(config: BridgeConfig, client: BridgeClient) -> Any:
     if not isinstance(decisions, list):
         return resp
     more_exist = len(decisions) > OPEN_DECISIONS_PAGE
+    filter_ignored = False
     if config.repository:
         resp.data["repository"] = config.repository
+        kept = [d for d in decisions if not _decision_outside_repository(d, config.repository)]
+        filter_ignored = len(kept) != len(decisions)
+        decisions = kept
     if more_exist:
         decisions = decisions[:OPEN_DECISIONS_PAGE]
+    if more_exist or filter_ignored:
         resp.data["decisions"] = decisions
         resp.data["count"] = len(decisions)
         resp.data["truncated"] = True
+        resp.data["truncatedCertain"] = more_exist and not filter_ignored
+    if filter_ignored:
+        resp.data["note"] = (
+            "Bridge returned open decisions from other repositories (an older server that ignores "
+            "the repository filter); they were dropped, and older open decisions for this "
+            "repository may be missing. Run 'brg decide list --status OPEN --limit 100' to see more."
+        )
+    elif more_exist:
         resp.data["note"] = (
             f"Showing the newest {OPEN_DECISIONS_PAGE} open decisions"
             + (" for this repository" if config.repository else "")
@@ -622,8 +660,9 @@ def call_mcp_tool_handler(
 
             raw_user = str(args_dict["user"]).strip()
             roster = dict(config.team_roster)
-            if "@" not in raw_user and raw_user.lower() not in roster and not config.email_domain:
-                roster = _fetch_server_roster_if_needed(config, client)
+            if "@" not in raw_user and raw_user.lower() not in roster:
+                # A cached roster can be stale: ask the server before falling back to emailDomain.
+                roster = _fetch_server_roster_if_needed(config, client, force=True)
             resolved_u = resolve_user_identity(raw_user, roster=roster, email_domain=config.email_domain)
             if not resolved_u["email"]:
                 # Seams are credited by email: keeping the old email under the new name would
