@@ -387,6 +387,8 @@ def handle_tasks_update(
     tier = getattr(args, "tier", None)
     if tier:
         body["verificationTier"] = str(tier).strip().upper()
+    if config.user_email:
+        body["actorEmail"] = config.user_email
     if config.organization_id:
         body["organizationId"] = config.organization_id
 
@@ -434,6 +436,8 @@ def handle_tasks_cancel(
             "status": "CANCELED",
             "aiJudgeReasoning": reason,
         }
+        if config.user_email:
+            body["actorEmail"] = config.user_email
         if config.organization_id:
             body["organizationId"] = config.organization_id
         resp = client.request("PATCH", "/api/v1/tasks", json_body=body)
@@ -668,7 +672,10 @@ def handle_tasks_start(
         patch_body: dict[str, Any] = {
             "taskId": str(target_task.get("id") or task_id),
             "status": "IN_PROGRESS",
+            "claimAssignee": True,
         }
+        if config.user_email:
+            patch_body["actorEmail"] = config.user_email
         if config.organization_id:
             patch_body["organizationId"] = config.organization_id
         patch_resp = client.request("PATCH", "/api/v1/tasks", json_body=patch_body)
