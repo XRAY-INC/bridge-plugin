@@ -713,6 +713,17 @@ def handle_tasks_start(
     }
     if target_task is not None:
         payload["status"] = task_status
+    if target_task is not None and server_checked and config.is_authenticated and config.is_work_context and not bool(getattr(args, "no_capsule", False)):
+        resolved_tid = str(target_task.get("id") or task_id)
+        cap_params: dict[str, Any] = {"taskId": resolved_tid, "compile": "1"}
+        if config.organization_id:
+            cap_params["organizationId"] = config.organization_id
+        cap_resp = client.request("GET", "/api/v1/fleet/capsules", params=cap_params, require_auth=False)
+        cap_obj = cap_resp.data.get("capsule") if cap_resp.ok and isinstance(cap_resp.data.get("capsule"), dict) else None
+        if isinstance(cap_obj, dict) and (cap_obj.get("id") or cap_obj.get("goalSummary") or cap_obj.get("compiledMarkdown")):
+            cap_summary = _extract_capsule_summary(cap_obj, resolved_tid, config.api_url)
+            payload["capsule"] = cap_obj
+            payload["capsuleSummary"] = cap_summary
     if warnings:
         payload["warnings"] = warnings
     human_lines = [
@@ -722,6 +733,8 @@ def handle_tasks_start(
     ]
     if worktree_path:
         human_lines.append(f"  Worktree    : {worktree_path}")
+    if "capsuleSummary" in payload:
+        human_lines.extend(_format_capsule_start_lines(payload["capsuleSummary"]))
     human_lines.extend(f"Warning: {w}" for w in warnings)
 
     emit_output(payload, human_lines, force_json=force_json, stdout_stream=stdout_stream)
@@ -1066,6 +1079,171 @@ def handle_jobs_complete(
     return resp.exit_code
 
 
+def _infer_capsule_task_kind(cap: dict[str, Any]) -> str:
+    raw = str(cap.get("taskKind") or "").strip().lower()
+    if raw in ("engineering", "ops"):
+        return raw
+    md = str(cap.get("compiledMarkdown") or "")
+    if "ops" in md.lower() and "task kind" in md.lower():
+        if re.search(r"task\s*kind[^\n]*\bops\b", md, re.IGNORECASE):
+            return "ops"
+    proj = cap.get("project") if isinstance(cap.get("project"), dict) else {}
+    if proj.get("repositoryFullName"):
+        return "engineering"
+    verify = str(cap.get("verificationCommand") or "").strip().lower()
+    if any(k in verify for k in ("test", "pytest", "vitest", "tsc", "npm", "cargo", "go ")):
+        return "engineering"
+    return "ops" if md and "ops" in md.lower() and "engineering" not in md.lower() else "engineering"
+
+
+def _extract_markdown_bullets(md: str, heading_pattern: str) -> list[str]:
+    if not md:
+        return []
+    lines = md.splitlines()
+    in_section = False
+    bullets: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if re.match(r"^#{1,4}\s+", stripped):
+            if in_section:
+                break
+            if re.search(heading_pattern, stripped, re.IGNORECASE):
+                in_section = True
+            continue
+        if in_section and re.match(r"^[-*•]\s+", stripped):
+            bullets.append(re.sub(r"^[-*•]\s+", "", stripped).strip())
+        elif in_section and re.match(r"^\d+\.\s+", stripped):
+            bullets.append(re.sub(r"^\d+\.\s+", "", stripped).strip())
+    return bullets
+
+
+def _extract_capsule_summary(cap: dict[str, Any], task_id: str, api_url: str) -> dict[str, Any]:
+    resolved_tid = str(cap.get("taskId") or task_id).strip()
+    version = int(cap.get("version") or 1)
+    task_kind = _infer_capsule_task_kind(cap)
+    base_url = (api_url or "https://bridge.xray.tech").rstrip("/")
+    canonical_url = f"{base_url}/tasks/{resolved_tid}" if resolved_tid else base_url
+    md = str(cap.get("compiledMarkdown") or "").strip()
+
+    rules = cap.get("proceduralRules") if isinstance(cap.get("proceduralRules"), dict) else {}
+    raw_dod = cap.get("acceptanceCriteria") or rules.get("acceptanceCriteria") or rules.get("definitionOfDone")
+    dod = [str(item).strip() for item in raw_dod if str(item).strip()] if isinstance(raw_dod, list) else []
+    if not dod:
+        dod = _extract_markdown_bullets(md, r"definition\s+of\s+done|acceptance\s+criteria")
+
+    raw_blockers = cap.get("openBlockers") or rules.get("openBlockers") or rules.get("openBlockingDecisions")
+    blockers = [str(item).strip() for item in raw_blockers if str(item).strip()] if isinstance(raw_blockers, list) else []
+    if not blockers:
+        blockers = _extract_markdown_bullets(md, r"open\s+block|blocking\s+decision")
+
+    raw_citations = cap.get("episodicCitations")
+    citations = raw_citations if isinstance(raw_citations, list) else []
+
+    frozen = cap.get("frozenGlobs")
+    frozen_globs = [str(g) for g in frozen] if isinstance(frozen, list) else []
+
+    return {
+        "capsuleId": cap.get("id"),
+        "taskId": resolved_tid,
+        "version": version,
+        "taskKind": task_kind,
+        "goalSummary": str(cap.get("goalSummary") or "").strip(),
+        "verificationCommand": str(cap.get("verificationCommand") or "").strip(),
+        "frozenGlobs": frozen_globs,
+        "definitionOfDone": dod,
+        "openBlockers": blockers,
+        "citationCount": len(citations),
+        "citations": citations,
+        "canonicalUrl": canonical_url,
+    }
+
+
+def _format_capsule_start_lines(summary: dict[str, Any]) -> list[str]:
+    lines = [
+        f"  Capsule v{summary.get('version', 1)} [{summary.get('taskKind', 'engineering')}] : {summary.get('canonicalUrl', '')}"
+    ]
+    if summary.get("goalSummary"):
+        lines.append(f"  Goal        : {summary['goalSummary']}")
+    if summary.get("verificationCommand"):
+        lines.append(f"  Verify Cmd  : {summary['verificationCommand']}")
+    if summary.get("frozenGlobs"):
+        lines.append(f"  Frozen Globs: {', '.join(summary['frozenGlobs'])}")
+    dod = summary.get("definitionOfDone") or []
+    if dod:
+        lines.append(f"  DoD ({len(dod)})     : {dod[0]}" + (f" (+{len(dod) - 1} more)" if len(dod) > 1 else ""))
+    blockers = summary.get("openBlockers") or []
+    if blockers:
+        lines.append(f"  Blockers    : {len(blockers)} open")
+    return lines
+
+
+def _format_capsule_human(summary: dict[str, Any], compiled_markdown: str, task_id: str) -> str:
+    header = f"Capsule v{summary.get('version', 1)} [{summary.get('taskKind', 'engineering')}] · {summary.get('canonicalUrl', '')}"
+    if compiled_markdown:
+        if summary.get("canonicalUrl") and summary["canonicalUrl"] not in compiled_markdown:
+            return f"{header}\n\n{compiled_markdown}"
+        return compiled_markdown
+    lines = [header]
+    if summary.get("goalSummary"):
+        lines.append(f"Goal: {summary['goalSummary']}")
+    dod = summary.get("definitionOfDone") or []
+    if dod:
+        lines.append("Definition of Done:")
+        lines.extend(f"  - {item}" for item in dod)
+    blockers = summary.get("openBlockers") or []
+    if blockers:
+        lines.append("Open Blockers:")
+        lines.extend(f"  - {item}" for item in blockers)
+    cits = summary.get("citations") or []
+    if cits:
+        lines.append(f"Citations ({len(cits)}):")
+        for c in cits[:5]:
+            if isinstance(c, dict):
+                stmt = c.get("statement") or c.get("quote") or c.get("title") or str(c)
+                src = c.get("sourceLabel") or c.get("sourceProvider") or ""
+                lines.append(f"  - [{src}] {stmt}" if src else f"  - {stmt}")
+            else:
+                lines.append(f"  - {c}")
+    if summary.get("verificationCommand"):
+        lines.append(f"Verify: {summary['verificationCommand']}")
+    if summary.get("frozenGlobs"):
+        lines.append(f"Frozen Globs: {', '.join(summary['frozenGlobs'])}")
+    return "\n".join(lines) if len(lines) > 1 else f"Compiled capsule for task {task_id} (v{summary.get('version', 1)})."
+
+
+def _resolve_capsule_task_ref(
+    raw_ref: str,
+    config: BridgeConfig,
+    client: BridgeClient,
+) -> tuple[str, dict[str, Any] | None]:
+    """Resolve a task ID, external ID, or search phrase via GET /api/v1/tasks."""
+    ref = raw_ref.strip()
+    if not ref:
+        return "", None
+    looks_like_id = " " not in ref and (ref.startswith(("cm", "task_", "t_")) or re.match(r"^[A-Z]+-\d+$", ref))
+    if looks_like_id or not (config.is_authenticated and config.is_work_context):
+        return ref, None
+    resp = client.request("GET", "/api/v1/tasks", require_auth=False)
+    tasks = resp.data.get("tasks", []) if resp.ok and isinstance(resp.data.get("tasks"), list) else []
+    if not tasks:
+        return ref, None
+    ref_lower = ref.lower()
+    for t in tasks:
+        if not isinstance(t, dict):
+            continue
+        if str(t.get("id") or "").lower() == ref_lower or str(t.get("externalId") or "").lower() == ref_lower:
+            return str(t.get("id") or ref), t
+    matches = [
+        t for t in tasks
+        if isinstance(t, dict) and ref_lower in str(t.get("title") or "").lower()
+    ]
+    if not matches:
+        return ref, None
+    matches.sort(key=lambda t: str(t.get("status") or "").upper() in ("DONE", "CANCELED"))
+    chosen = matches[0]
+    return str(chosen.get("id") or ref), chosen
+
+
 def handle_tasks_capsule(
     args: Any,
     config: BridgeConfig,
@@ -1076,16 +1254,18 @@ def handle_tasks_capsule(
 ) -> int:
     """Compile or fetch a grounded Execution Context Capsule for a task (/api/v1/fleet/capsules)."""
     compile_all = bool(getattr(args, "compile_all", False))
+    recompile = bool(getattr(args, "recompile", False))
+    prefer_get = bool(getattr(args, "prefer_get", False))
     branch = detect_git_branch(cwd=config.workspace_root, env=config.env)
     branch_state = get_branch_state(config, branch=branch)
-    task_id = str(getattr(args, "task_id", None) or branch_state.get("taskId") or "").strip()
+    raw_ref = str(getattr(args, "task_id", None) or branch_state.get("taskId") or "").strip()
 
-    if not compile_all and not task_id:
+    if not compile_all and not raw_ref:
         emit_output(
             {
                 "ok": False,
                 "error": "TASK_ID_REQUIRED",
-                "message": "Provide a taskId, pass --compile-all, or run on a branch bound via 'brg tasks start'.",
+                "message": "Provide a taskId or search phrase, pass --compile-all, or run on a branch bound via 'brg tasks start'.",
             },
             "Error: taskId is required (or pass --compile-all).",
             force_json=force_json,
@@ -1093,24 +1273,53 @@ def handle_tasks_capsule(
         )
         return EXIT_ERROR
 
+    matched_task: dict[str, Any] | None = None
+    task_id = raw_ref
+    if not compile_all and raw_ref:
+        task_id, matched_task = _resolve_capsule_task_ref(raw_ref, config, client)
+
+    raw_frozen = getattr(args, "frozen_globs", None)
+    verify_cmd = getattr(args, "verify_cmd", None)
+
     body: dict[str, Any] = {}
     if compile_all:
         body["compileAllOpen"] = True
     else:
         body["taskId"] = task_id
 
-    raw_frozen = getattr(args, "frozen_globs", None)
     if raw_frozen:
         body["frozenGlobs"] = [g.strip() for g in str(raw_frozen).split(",") if g.strip()]
-    verify_cmd = getattr(args, "verify_cmd", None)
     if verify_cmd:
         body["verificationCommand"] = str(verify_cmd).strip()
     if config.organization_id:
         body["organizationId"] = config.organization_id
 
-    resp = client.request("POST", "/api/v1/fleet/capsules", json_body=body)
-    if not resp.ok and task_id and not compile_all:
-        resp = client.request("GET", "/api/v1/fleet/capsules", params={"taskId": task_id, "compile": "1"})
+    use_get_first = (
+        prefer_get
+        and not compile_all
+        and not recompile
+        and not raw_frozen
+        and not verify_cmd
+    )
+
+    recompiled = False
+    if use_get_first:
+        params: dict[str, Any] = {"taskId": task_id, "compile": "1"}
+        if config.organization_id:
+            params["organizationId"] = config.organization_id
+        resp = client.request("GET", "/api/v1/fleet/capsules", params=params)
+        if not resp.ok or not isinstance(resp.data.get("capsule"), dict):
+            resp = client.request("POST", "/api/v1/fleet/capsules", json_body=body)
+            recompiled = bool(resp.ok)
+    else:
+        resp = client.request("POST", "/api/v1/fleet/capsules", json_body=body)
+        recompiled = bool(resp.ok)
+        if not resp.ok and task_id and not compile_all and not recompile:
+            params = {"taskId": task_id, "compile": "1"}
+            if config.organization_id:
+                params["organizationId"] = config.organization_id
+            resp = client.request("GET", "/api/v1/fleet/capsules", params=params)
+            recompiled = False
 
     if compile_all:
         capsules = resp.data.get("capsules", []) if isinstance(resp.data.get("capsules"), list) else []
@@ -1123,14 +1332,28 @@ def handle_tasks_capsule(
         return resp.exit_code
 
     cap = resp.data.get("capsule") if isinstance(resp.data.get("capsule"), dict) else {}
-    markdown = str(cap.get("compiledMarkdown") or "").strip()
+    summary = _extract_capsule_summary(cap, task_id, config.api_url)
+    compiled_markdown = str(cap.get("compiledMarkdown") or "").strip()
+    out_payload = {
+        **resp.data,
+        "taskId": summary["taskId"] or task_id,
+        "taskKind": summary["taskKind"],
+        "version": summary["version"],
+        "canonicalUrl": summary["canonicalUrl"],
+        "recompiled": recompiled,
+        "capsuleSummary": summary,
+    }
+    if matched_task is not None:
+        out_payload["matchedTask"] = {
+            "id": matched_task.get("id"),
+            "title": matched_task.get("title"),
+            "status": matched_task.get("status"),
+        }
     human = (
-        markdown
-        if (resp.ok and markdown)
-        else f"Compiled capsule for task {task_id} (v{cap.get('version', 1)})."
+        _format_capsule_human(summary, compiled_markdown, task_id)
         if resp.ok
         else f"Error fetching capsule for task {task_id}: {resp.error}"
     )
-    emit_output(resp.data, human, force_json=force_json, stdout_stream=stdout_stream)
+    emit_output(out_payload, human, force_json=force_json, stdout_stream=stdout_stream)
     return resp.exit_code
 

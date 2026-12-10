@@ -121,9 +121,15 @@ brg tasks create "Add PKCE to OAuth login" --tier TIER1_READY --proof "PR #42 me
 brg tasks update <taskId> --reason "Waiting on the API owner's review"
 
 # Checkout feat/<taskId>-<slug> (or --worktree, which also copies .bridge/bridge.json into the worktree) and bind branch -> taskId in .bridge/state.json.
-# Marks the task IN_PROGRESS in Bridge first. An id (or external id) Bridge doesn't know exits 1 with TASK_NOT_FOUND and
-# creates no branch. Offline or without an API key, it binds locally only and says the task was not checked.
+# Marks the task IN_PROGRESS in Bridge first and auto-surfaces its Capsule v2 summary (pass --no-capsule to skip).
+# An id (or external id) Bridge doesn't know exits 1 with TASK_NOT_FOUND and creates no branch.
 brg tasks start <taskId> --slug oauth-pkce
+
+# Fetch or recompile a grounded Execution Context Capsule v2 (taskKind, DoD, open blockers, citations, canonical link)
+brg capsule <taskId> --json
+brg capsule "oauth pkce" --json
+brg capsule <taskId> --recompile --json
+brg tasks capsule <taskId> --compile-all --json
 
 # Submit a bounded <=280 char verification fact for two-sided task reconciliation
 brg tasks verify <taskId> "Verified PKCE token exchange in vitest suite (14/14 passing)"
