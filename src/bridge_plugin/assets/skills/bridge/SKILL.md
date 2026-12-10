@@ -44,9 +44,14 @@ brg status --json
 ### Step 2 — Issue-Driven Branching & Scope Reservation
 When starting work on a task or queued agent job:
 ```bash
-# Mark the task IN_PROGRESS, bind branch -> taskId in .bridge/state.json and check out feat/<taskId>-<slug>
+# Mark the task IN_PROGRESS, bind branch -> taskId in .bridge/state.json, check out feat/<taskId>-<slug>,
+# and auto-surface its grounded Capsule v2 summary (pass --no-capsule to skip)
 # (exits 1 with TASK_NOT_FOUND for an id Bridge doesn't know)
 brg tasks start <taskId> --slug <short-slug>
+
+# Fetch or recompile a grounded Capsule v2 (DoD, blockers, citations, frozen globs, canonical link)
+brg capsule <taskId> [--recompile] [--json]
+brg capsule "search phrase" [--json]
 
 # Or claim a dispatched agent job
 brg jobs claim <jobId> --globs "src/module/*"
@@ -115,5 +120,5 @@ brg handoff "Completed PKCE flow; ready for staging review"
   - `bridge_seam`: `action: "log" | "edit" | "retract" | "list"`; `tag: "win" | "decision" | "friction" | "handoff"`. `list` is org-wide unless `repo` is set. `user` must resolve to an email (roster or `emailDomain`), else `USER_NOT_RESOLVED`.
   - `bridge_decide`: `action: "list" | "propose" | "edit" | "annotate" | "score" | "resolve" | "status"`. `score` needs `decision_id`, `option`, `criterion` and `score` (else `MISSING_ARGUMENT`).
   - `bridge_scope`: `action: "claim" | "release" | "list" | "freeze" | "unfreeze" | "savepoint" | "undo"`.
-  - `bridge_job`: `action: "list" | "dispatch" | "claim" | "complete" | "capsule"`.
+  - `bridge_job`: `action: "list" | "dispatch" | "claim" | "complete" | "capsule"`. Supports `recompile` and `search` with `action: "capsule"`.
   - `bridge_fact`: Direct bounded `<=280 char` fact ingestion for two-sided task reconciliation.

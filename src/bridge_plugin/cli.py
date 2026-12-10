@@ -548,6 +548,12 @@ def build_parser() -> argparse.ArgumentParser:
     t_start_p.add_argument("--worktree", action="store_true", help="Create isolated git worktree.")
     t_start_p.add_argument("--no-checkout", action="store_true", help="Bind state without git checkout.")
     t_start_p.add_argument(
+        "--no-capsule",
+        action="store_true",
+        default=False,
+        help="Skip fetching and printing Capsule v2 summary on task start.",
+    )
+    t_start_p.add_argument(
         "--reopen",
         action="store_true",
         help="Mark a DONE or verified task IN_PROGRESS again (by default a finished task is not reopened).",
@@ -582,11 +588,24 @@ def build_parser() -> argparse.ArgumentParser:
     t_cancel_p.add_argument("--json", action="store_true", default=False)
 
     t_capsule_p = tasks_sub.add_parser("capsule", help="Compile or fetch a grounded Execution Context Capsule for a task.")
-    t_capsule_p.add_argument("task_id", nargs="?", help="Task ID (defaults to bound branch taskId).")
+    t_capsule_p.add_argument("task_id", nargs="?", help="Task ID, external ID, or search phrase (defaults to bound branch taskId).")
+    t_capsule_p.add_argument("--recompile", action="store_true", default=False, help="Force POST /api/v1/fleet/capsules recompile.")
     t_capsule_p.add_argument("--compile-all", action="store_true", help="Compile capsules for all open non-archived workspace tasks.")
     t_capsule_p.add_argument("--frozen-globs", "--globs", dest="frozen_globs", help="Optional comma-separated frozen file globs.")
     t_capsule_p.add_argument("--verify-cmd", help="Optional verification command override.")
     t_capsule_p.add_argument("--json", action="store_true", default=False)
+
+    cap_p = subparsers.add_parser(
+        "capsule",
+        help="Fetch or recompile a grounded Execution Context Capsule v2 for a task (by ID or search phrase).",
+    )
+    cap_p.add_argument("task_id", nargs="?", help="Task ID, external ID, or search phrase (defaults to bound branch taskId).")
+    cap_p.add_argument("--recompile", action="store_true", default=False, help="Force POST /api/v1/fleet/capsules recompile.")
+    cap_p.add_argument("--compile-all", action="store_true", help="Compile capsules for all open non-archived workspace tasks.")
+    cap_p.add_argument("--frozen-globs", "--globs", dest="frozen_globs", help="Optional comma-separated frozen file globs.")
+    cap_p.add_argument("--verify-cmd", help="Optional verification command override.")
+    cap_p.add_argument("--json", action="store_true", default=False)
+    cap_p.set_defaults(prefer_get=True)
 
     jobs_parser = subparsers.add_parser("jobs", help="List, dispatch, claim, or complete dispatched agent jobs.")
     jobs_sub = jobs_parser.add_subparsers(dest="jobs_action")
@@ -1114,6 +1133,9 @@ def run_cli(
             return handle_tasks_cancel(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
         if sub == "capsule":
             return handle_tasks_capsule(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
+
+    if cmd == "capsule":
+        return handle_tasks_capsule(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
 
     if cmd == "jobs":
         sub = getattr(args, "jobs_action", None) or "list"

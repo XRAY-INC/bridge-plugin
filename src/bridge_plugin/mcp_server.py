@@ -141,7 +141,7 @@ def _tool(name: str, description: str, props: dict[str, Any], **extra: Any) -> d
 MCP_TOOLS: list[dict[str, Any]] = [
     _tool(
         "bridge_context",
-        "Read/update status, branch, claims, user, scratchpad.",
+        "Status, branch, claims, user, scratchpad.",
         {
             "user": _S,
             "email": _S,
@@ -155,12 +155,12 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "bridge_context_pull",
-        "Pull 7d org context: tasks, decisions, leases, seams, briefs.",
+        "Pull 7d context: tasks, decisions, leases, seams, briefs.",
         {"days": _I, "team": _S, "repo": _S},
     ),
     _tool(
         "bridge_brief_latest",
-        "ORG/TEAM Morning Briefs and 72h corrections.",
+        "ORG/TEAM briefs and 72h corrections.",
         {"team": _S, "kind": {"type": "string", "enum": ["DAILY_BRIEF", "ACCOMPLISHMENT_DIGEST", "TEAM_ROLLUP"]}},
     ),
     _tool(
@@ -188,7 +188,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "bridge_decide",
-        "List/propose/edit/annotate/score/resolve/check 1-Click Decisions.",
+        "List/propose/edit/annotate/score/resolve/check decisions.",
         {
             "action": {"type": "string", "enum": ["list", "propose", "edit", "annotate", "score", "resolve", "status"]},
             "decision_id": _S,
@@ -253,6 +253,8 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "harness": _S,
             "markdown": _S,
             "compile_all": _B,
+            "recompile": _B,
+            "search": _S,
             "pr_url": _S,
             "commit_sha": _S,
             "files": _S,
@@ -262,7 +264,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
     ),
     _tool(
         "bridge_fact",
-        "Ingest a <=280-char verification fact for a task.",
+        "Ingest <=280-char task verification fact.",
         {
             "statement": _S,
             "task_id": _S,
@@ -947,8 +949,10 @@ def call_mcp_tool_handler(
             code = handle_jobs_dispatch(ns, config, client, force_json=True, stdout_stream=buf)
         elif action == "capsule":
             ns = argparse.Namespace(
-                task_id=args_dict.get("task_id") or args_dict.get("job_id"),
+                task_id=args_dict.get("task_id") or args_dict.get("search") or args_dict.get("job_id"),
                 compile_all=bool(args_dict.get("compile_all", False)),
+                recompile=bool(args_dict.get("recompile", False)),
+                prefer_get=not bool(args_dict.get("recompile", False)),
                 frozen_globs=args_dict.get("globs"),
                 verify_cmd=args_dict.get("verify_cmd"),
             )
