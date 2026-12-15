@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping
 
 from . import __version__
-from .config import BridgeConfig
+from .config import BridgeConfig, compute_api_key_fingerprint, save_auth_health
 from .runtime import (
     EXIT_AUTH_MISSING,
     EXIT_CONCURRENCY_BLOCK,
@@ -200,6 +200,17 @@ class BridgeClient:
             ok = 200 <= status_code < 300 and bool(parsed.get("ok", True))
             if not ok and exit_code == EXIT_OK:
                 exit_code = EXIT_ERROR
+            if ok and not anonymous and self.config.api_key:
+                fp = compute_api_key_fingerprint(self.config.api_key)
+                if fp:
+                    save_auth_health(
+                        "ok",
+                        fp,
+                        status_code=status_code,
+                        env=self._health_env(),
+                    )
+            elif not ok and not anonymous and self.config.api_key and status_code in (401, 403):
+                self._record_auth_rejection(status_code, parsed)
             return BridgeResponse(
                 ok=ok,
                 status_code=status_code,
@@ -221,6 +232,8 @@ class BridgeClient:
                 parsed["ok"] = False
             if "error" not in parsed:
                 parsed["error"] = f"HTTP_{status_code}"
+            if not anonymous and self.config.api_key and status_code in (401, 403):
+                self._record_auth_rejection(status_code, parsed)
             return BridgeResponse(
                 ok=False,
                 status_code=status_code,
@@ -248,6 +261,39 @@ class BridgeClient:
                 },
                 error="NETWORK_ERROR",
             )
+
+    def _health_env(self) -> Mapping[str, str]:
+        if self.config.credentials_path:
+            merged = dict(self._env)
+            merged["BRIDGE_CREDENTIALS_PATH"] = str(self.config.credentials_path)
+            return merged
+        return self._env
+
+    def _record_auth_rejection(self, status_code: int, parsed: Mapping[str, Any]) -> None:
+        err_code = str(parsed.get("error") or "").strip().upper()
+        # Org/scope mismatch means the key itself is still valid, just lacks access for this org/route.
+        if status_code == 403 and any(
+            tok in err_code
+            for tok in ("CROSS_TENANT", "TENANT_ACCESS", "MEMBERSHIP_REQUIRED", "SCOPE", "ADMIN_REQUIRED", "PERMISSION")
+        ):
+            return
+        if not err_code or "REVOKED" in err_code or "INVALID" in err_code or "EXPIRED" in err_code or "UNAUTHORIZED" in err_code or status_code == 401:
+            fp = compute_api_key_fingerprint(self.config.api_key)
+            if fp:
+                msg = str(parsed.get("message") or f"Bridge API key rejected (HTTP {status_code}).")
+                save_auth_health(
+                    "disconnected",
+                    fp,
+                    status_code=status_code,
+                    error=err_code or f"HTTP_{status_code}",
+                    message=msg,
+                    env=self._health_env(),
+                )
+                settings_url = f"{self.config.api_url.rstrip('/')}/settings#api-keys"
+                emit_stderr(
+                    f"⚠️ [BRIDGE DISCONNECTED] API key rejected ({err_code or f'HTTP_{status_code}'}). "
+                    f"Reconnect at {settings_url} then run: brg auth login --api-key <key>"
+                )
 
     @staticmethod
     def _parse_json_bytes(raw_bytes: bytes) -> dict[str, Any]:

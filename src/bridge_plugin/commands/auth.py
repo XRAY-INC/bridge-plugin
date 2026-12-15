@@ -21,6 +21,7 @@ from ..config import (
     reserved_identity_is_kept,
     BridgeConfig,
     clear_user_credentials,
+    compute_api_key_fingerprint,
     decode_api_key_claims,
     get_branch_state,
     load_local_claims,
@@ -28,6 +29,7 @@ from ..config import (
     normalize_team_roster,
     resolve_config,
     resolve_user_identity,
+    save_auth_health,
     save_cached_roster,
     save_session_user,
     save_user_credentials,
@@ -142,6 +144,14 @@ def handle_auth_login(
             user_email=user_email,
             env={"BRIDGE_CREDENTIALS_PATH": str(config.credentials_path)},
         )
+    fp = compute_api_key_fingerprint(api_key)
+    if fp:
+        health_env = (
+            {**(config.env or {}), "BRIDGE_CREDENTIALS_PATH": str(cred_path)}
+            if cred_path
+            else config.env
+        )
+        save_auth_health("ok", fp, status_code=200 if check.ok else None, env=health_env)
     key_hint = f"{api_key[:14]}...{api_key[-4:]}" if len(api_key) > 18 else f"{api_key[:4]}..."
     key_label = decode_api_key_claims(api_key).get("label")
     payload = {

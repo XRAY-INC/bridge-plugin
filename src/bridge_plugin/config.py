@@ -504,6 +504,70 @@ def get_credentials_path(env: Mapping[str, str] | None = None) -> Path:
     return base / "bridge" / "credentials.json"
 
 
+def compute_api_key_fingerprint(api_key: str | None) -> str:
+    """Return a short non-reversible SHA-256 fingerprint for matching local auth health to a key."""
+    cleaned = str(api_key or "").strip()
+    if not cleaned:
+        return ""
+    return hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:16]
+
+
+def get_auth_health_path(env: Mapping[str, str] | None = None) -> Path:
+    """Return path to auth_health.json stored alongside credentials.json."""
+    return get_credentials_path(env=env).parent / "auth_health.json"
+
+
+def load_auth_health(env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Load persisted CLI API key auth health from auth_health.json."""
+    path = get_auth_health_path(env=env)
+    if not path.is_file():
+        return {}
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        return loaded if isinstance(loaded, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_auth_health(
+    status: str,
+    key_fingerprint: str,
+    *,
+    status_code: int | None = None,
+    error: str | None = None,
+    message: str | None = None,
+    checked_at_epoch: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Persist CLI API key auth health locally so status-bar hooks can nag on disconnects."""
+    if not key_fingerprint:
+        return None
+    path = get_auth_health_path(env=env)
+    now_epoch = float(time.time() if checked_at_epoch is None else checked_at_epoch)
+    payload: dict[str, Any] = {
+        "status": status,
+        "keyFingerprint": key_fingerprint,
+        "checkedAtEpoch": now_epoch,
+        "checkedAt": datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat(),
+    }
+    if status_code is not None:
+        payload["statusCode"] = int(status_code)
+    if error:
+        payload["error"] = str(error)
+    if message:
+        payload["message"] = str(message)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+        return path
+    except Exception:
+        return None
+
+
 def load_user_credentials(env: Mapping[str, str] | None = None) -> dict[str, Any]:
     """Load credentials from ~/.config/bridge/credentials.json."""
     cred_path = get_credentials_path(env=env)
