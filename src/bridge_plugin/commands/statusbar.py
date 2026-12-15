@@ -7,14 +7,17 @@ import os
 import re
 import subprocess
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
 from ..config import (
     BridgeConfig,
+    compute_api_key_fingerprint,
     get_branch_state,
     get_credentials_path,
+    load_auth_health,
     load_local_claims,
     load_user_credentials,
     resolve_config,
@@ -321,12 +324,69 @@ def save_status_bar_config(
     }
 
 
+DEFAULT_AUTH_HEALTH_TTL_SECONDS = 14400
+
+
+def _maybe_probe_auth_health(
+    config: BridgeConfig,
+    *,
+    ttl_seconds: float = DEFAULT_AUTH_HEALTH_TTL_SECONDS,
+    timeout: float = 1.5,
+    transport: Any = None,
+) -> dict[str, Any]:
+    """Return persisted auth health, probing Bridge at most once per ttl_seconds."""
+    health_env = (
+        {**config.env, "BRIDGE_CREDENTIALS_PATH": str(config.credentials_path)}
+        if config.credentials_path
+        else config.env
+    )
+    fp = compute_api_key_fingerprint(config.api_key)
+    if not fp:
+        return {}
+    cached = load_auth_health(env=health_env)
+    if cached.get("keyFingerprint") != fp:
+        cached = {}
+    else:
+        checked_at = cached.get("checkedAtEpoch")
+        if isinstance(checked_at, (int, float)) and (time.time() - float(checked_at)) < ttl_seconds:
+            return cached
+
+    offline_val = str(config.env.get("BRIDGE_OFFLINE", "")).strip().lower()
+    if offline_val in ("1", "true", "yes"):
+        return cached
+    if (
+        config.env.get("PYTEST_CURRENT_TEST")
+        and transport is None
+        and config.env.get("BRIDGE_TEST_AUTH_PROBE") != "1"
+    ):
+        return cached
+
+    try:
+        from ..client import BridgeClient
+
+        probe_client = BridgeClient(
+            config,
+            agent_id="bridge-statusbar",
+            timeout=timeout,
+            transport=transport,
+            env=config.env,
+        )
+        probe_client.request("GET", "/api/v1/fleet/api-keys", require_auth=False, allow_unbound=True)
+    except Exception:
+        return cached
+
+    refreshed = load_auth_health(env=health_env)
+    return refreshed if refreshed.get("keyFingerprint") == fp else cached
+
+
 def render_status_bar(
     config: BridgeConfig,
     *,
     explicit_agent: str | None = None,
     explicit_model: str | None = None,
     force: bool = False,
+    probe_auth: bool = True,
+    probe_transport: Any = None,
 ) -> dict[str, Any]:
     """Render the modular Bridge turn status bar and return both structured telemetry and the formatted line."""
     if config.disabled and not force:
@@ -532,6 +592,43 @@ def render_status_bar(
         parts.append(f"spool:{spool_count}")
 
     line = "[" + " │ ".join(parts) + "]"
+
+    is_disconnected = False
+    disconnect_error: str | None = None
+    disconnect_message: str | None = None
+    nag_banner: str | None = None
+    if work_bound and has_token and config.api_key:
+        health_env = (
+            {**config.env, "BRIDGE_CREDENTIALS_PATH": str(config.credentials_path)}
+            if config.credentials_path
+            else config.env
+        )
+        health = (
+            _maybe_probe_auth_health(config, transport=probe_transport)
+            if probe_auth
+            else load_auth_health(env=health_env)
+        )
+        if (
+            health.get("status") == "disconnected"
+            and health.get("keyFingerprint") == compute_api_key_fingerprint(config.api_key)
+        ):
+            is_disconnected = True
+            disconnect_error = str(health.get("error") or "UNAUTHORIZED")
+            disconnect_message = str(
+                health.get("message") or "Bridge API key was rejected or revoked."
+            )
+            settings_url = f"{config.api_url.rstrip('/')}/settings#api-keys"
+            nag_banner = (
+                "⚠️ [BRIDGE DISCONNECTED] Your Bridge API key was rejected/revoked — "
+                f"Bridge isn't seeing your activity! Reconnect: {settings_url} -> brg auth login --api-key <key>"
+            )
+
+    rendered_line = f"{line}\n{nag_banner}" if nag_banner else line
+    status_bar_out = (
+        rendered_line
+        if (enabled or force)
+        else (nag_banner or "")
+    )
     return {
         "ok": True,
         "enabled": enabled,
@@ -540,6 +637,11 @@ def render_status_bar(
         "snapshotsEnabled": config.snapshots_enabled,
         "workContext": work_bound,
         "authenticated": has_token,
+        "disconnected": is_disconnected,
+        "disconnectError": disconnect_error,
+        "disconnectMessage": disconnect_message,
+        "reconnectUrl": f"{config.api_url.rstrip('/')}/settings#api-keys" if is_disconnected else None,
+        "reconnectCommand": "brg auth login --api-key <key>" if is_disconnected else None,
         "modeBadge": mode_badge,
         "organizationId": config.organization_id if work_bound else None,
         "agencyOrganizationId": config.agency_organization_id if work_bound else None,
@@ -561,8 +663,8 @@ def render_status_bar(
         "frozenCount": len(frozen_globs),
         "spoolCount": spool_count,
         "segments": segs,
-        "statusBar": line if (enabled or force) else "",
-        "line": line,
+        "statusBar": status_bar_out,
+        "line": rendered_line,
     }
 
 
