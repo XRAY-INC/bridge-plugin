@@ -14,7 +14,7 @@ if str(SRC) not in sys.path:
 
 from bridge_plugin.client import BridgeClient
 from bridge_plugin.commands.auth import handle_auth_login
-from bridge_plugin.commands.statusbar import render_status_bar
+from bridge_plugin.commands.statusbar import DEFAULT_AUTH_HEALTH_TTL_SECONDS, render_status_bar
 from bridge_plugin.config import (
     compute_api_key_fingerprint,
     load_auth_health,
@@ -141,7 +141,42 @@ def test_stale_auth_health_triggers_cached_probe_and_catches_silent_revocation(t
     assert sb1["disconnected"] is True
     assert "[BRIDGE DISCONNECTED]" in sb1["statusBar"]
 
-    # Within 4h TTL, subsequent renders use cache with 0 network calls.
+    # Within 30m TTL, subsequent renders use cache with 0 network calls.
     sb2 = render_status_bar(cfg, probe_auth=True, probe_transport=revoked_probe)
     assert probe_calls == 1
     assert sb2["disconnected"] is True
+
+
+def test_auth_health_ttl_is_30_minutes_and_bound_repos_send_x_bridge_repo(tmp_path: Path) -> None:
+    assert DEFAULT_AUTH_HEALTH_TTL_SECONDS == 1800
+
+    key = "xrkey_v1.bound_repo.sig"
+    repo, env = _setup_work_repo(tmp_path, key)
+    cfg = resolve_config(cwd=repo, env=env)
+
+    # Bound WORK repo sends x-bridge-repo on authenticated requests, never on anonymous ones.
+    headers = BridgeClient(cfg, env=env).build_headers()
+    assert headers["x-bridge-repo"] == "acme/test"
+    anon_headers = BridgeClient(cfg, env=env).build_headers(anonymous=True)
+    assert "x-bridge-repo" not in anon_headers
+
+    # Unbound LOCAL directory never leaks repository info in x-bridge-repo.
+    local_dir = tmp_path / "personal-scratch"
+    local_dir.mkdir()
+    local_cfg = resolve_config(cwd=local_dir, env=env)
+    assert local_cfg.is_work_context is False
+    local_headers = BridgeClient(local_cfg, env=env).build_headers()
+    assert "x-bridge-repo" not in local_headers
+
+    # Status-bar probe includes x-bridge-repo so Bridge updates Repos / Context.
+    captured_headers: list[dict[str, str]] = []
+
+    def ok_probe(req, _t):
+        captured_headers.append({k.lower(): v for k, v in req.header_items()})
+        return (200, b'{"ok": true, "keys": []}')
+
+    sb = render_status_bar(cfg, probe_auth=True, probe_transport=ok_probe)
+    assert sb["disconnected"] is False
+    assert len(captured_headers) == 1
+    assert captured_headers[0].get("x-bridge-repo") == "acme/test"
+
