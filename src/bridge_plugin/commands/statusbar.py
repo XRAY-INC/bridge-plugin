@@ -26,6 +26,7 @@ from ..runtime import (
     detect_runtime_context,
     emit_output,
 )
+from .version import get_cached_update_status, maybe_trigger_background_version_check
 
 ALL_STATUS_SEGMENTS: tuple[str, ...] = (
     "scope",
@@ -39,6 +40,7 @@ ALL_STATUS_SEGMENTS: tuple[str, ...] = (
     "savepoints",
     "frozen",
     "spool",
+    "update",
 )
 
 
@@ -531,6 +533,14 @@ def render_status_bar(
     if segs.get("spool", True) and spool_count > 0:
         parts.append(f"spool:{spool_count}")
 
+    update_info = get_cached_update_status(config)
+    maybe_trigger_background_version_check(config, status=update_info)
+    if segs.get("update", True) and update_info["updateAvailable"] and update_info["targetVersion"]:
+        if update_info["updateRequired"]:
+            parts.append(f"⬆️ update:v{update_info['targetVersion']} (required)")
+        else:
+            parts.append(f"⬆️ update:v{update_info['targetVersion']}")
+
     line = "[" + " │ ".join(parts) + "]"
     return {
         "ok": True,
@@ -560,6 +570,11 @@ def render_status_bar(
         "latestSavepoint": latest_savepoint,
         "frozenCount": len(frozen_globs),
         "spoolCount": spool_count,
+        "pluginVersion": update_info["pluginVersion"],
+        "latestPluginVersion": update_info["latestVersion"],
+        "updateAvailable": update_info["updateAvailable"],
+        "updateRequired": update_info["updateRequired"],
+        "updateCommand": update_info["updateCommand"],
         "segments": segs,
         "statusBar": line if (enabled or force) else "",
         "line": line,

@@ -100,6 +100,8 @@ brg status --json
 # Render or customize the modular Turn Status Bar ([BRIDGE │ WORK/LOCAL │ repo:branch │ user │ agent/model │ ...])
 # Configured automatically by `brg setup` via Claude Code's native `statusLine` (`--statusline`)
 # and Antigravity's `PreInvocation` hook (`--hook`) + always-on plugin rule (`rules/AGENTS.md`).
+# Automatically surfaces `⬆️ update:vX.Y.Z` via a non-blocking 6h cache in `~/.cache/bridge/version-check.json`
+# when a newer `bridge-plugin` release is available (suppress with `--hide update` or `BRIDGE_NO_UPDATE_CHECK=1`).
 brg status-bar
 brg status-bar --json
 brg status-bar --statusline
