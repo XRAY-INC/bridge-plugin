@@ -98,10 +98,15 @@ brg briefs --team platform-eng --kind TEAM_ROLLUP --json
 brg status --json
 
 # Render or customize the modular Turn Status Bar ([BRIDGE │ WORK/LOCAL │ repo:branch │ user │ agent/model │ ...])
+# Configured automatically by `brg setup` via Claude Code's native `statusLine` (`--statusline`)
+# and Antigravity's `PreInvocation` hook (`--hook`) + always-on plugin rule (`rules/AGENTS.md`).
 brg status-bar
 brg status-bar --json
+brg status-bar --statusline
 brg status-bar --hide frozen,savepoints
 brg status-bar --reset
+brg status-bar --disable
+brg status-bar --enable
 ```
 
 ### Tasks & Dispatched Agent Jobs

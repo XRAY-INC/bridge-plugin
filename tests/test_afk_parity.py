@@ -414,10 +414,15 @@ def test_setup_machine_installs_global_harnesses(tmp_path: Path) -> None:
     assert res["ok"] is True
     assert res["globalScope"] is True
 
-    # 1. PreToolUse and PreInvocation/UserPromptSubmit status-bar hooks point to brg
+    # 1. PreToolUse and PreInvocation/UserPromptSubmit/statusLine status-bar hooks point to brg
     claude_cfg = json.loads(claude_settings.read_text(encoding="utf-8"))
     assert "brg guard" in claude_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert "status-bar --text" in claude_cfg["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert claude_cfg["statusLine"] == {
+        "type": "command",
+        "command": f"{bin_dir / 'brg'} status-bar --statusline",
+        "padding": 0,
+    }
 
     agy_cfg = json.loads(agy_hooks.read_text(encoding="utf-8"))
     assert "brg guard" in agy_cfg["bridge-guard"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -430,8 +435,10 @@ def test_setup_machine_installs_global_harnesses(tmp_path: Path) -> None:
     mcp_cfg = json.loads(agy_mcp.read_text(encoding="utf-8"))
     assert "bridge_bridge-mcp" in mcp_cfg["mcpServers"]
 
-    # 3. Global Antigravity plugin & Claude/Cursor/Codex skills are installed with full SKILL.md content
+    # 3. Global Antigravity plugin (including always-on rules/AGENTS.md) & Claude/Cursor/Codex skills are installed
     assert (fake_home / ".gemini" / "config" / "plugins" / "bridge" / "plugin.json").is_file()
+    agy_rule = (fake_home / ".gemini" / "config" / "plugins" / "bridge" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+    assert "[BRIDGE │ ...]" in agy_rule
     afk_skill = (
         fake_home / ".gemini" / "config" / "plugins" / "bridge" / "skills" / "bridge-afk" / "SKILL.md"
     ).read_text(encoding="utf-8")
@@ -632,6 +639,114 @@ def test_status_bar_disable_silences_text_and_hook_outputs(tmp_path: Path) -> No
     assert "[BRIDGE │" in enabled_line
     assert "Default-on Bridge Status Bar" not in enabled_line
     assert "include this line" not in enabled_line
+
+
+def test_status_bar_claude_statusline_and_hook_debounce(tmp_path: Path) -> None:
+    """Verify `--statusline` parses Claude Code stdin JSON and `--hook` debounces repeated PreInvocation calls."""
+    creds_path = tmp_path / "creds.json"
+    env = {
+        "BRIDGE_API_KEY": "xrkey_v1.work_token",
+        "BRIDGE_CREDENTIALS_PATH": str(creds_path),
+    }
+    work_dir = tmp_path / "Acme_Statusline"
+    work_dir.mkdir()
+    _init_git_repo(work_dir)
+    assert (
+        run_cli(
+            ["init", "--org", "org_acme", "--repo", "acme/bridge", "--no-setup"],
+            cwd=work_dir,
+            env=env,
+            stdout_stream=NonTTYBuffer(),
+        )
+        == EXIT_OK
+    )
+
+    # 1. Claude Code native statusLine stdin payload (non-TTY, ignores --json)
+    sl_stdin = io.StringIO(
+        json.dumps(
+            {
+                "workspace": {"current_dir": str(work_dir)},
+                "model": {"id": "claude-sonnet-4-6", "display_name": "Sonnet 4.6"},
+            }
+        )
+    )
+    out_sl = NonTTYBuffer()
+    assert (
+        run_cli(
+            ["status-bar", "--statusline", "--json"],
+            cwd=tmp_path,
+            env=env,
+            stdin_stream=sl_stdin,
+            stdout_stream=out_sl,
+        )
+        == EXIT_OK
+    )
+    sl_text = out_sl.getvalue()
+    assert sl_text.startswith("[BRIDGE │ WORK:org_acme │ acme/bridge:")
+    assert "claude/claude-sonnet-4-6" in sl_text
+    assert sl_text.count("\n") == 1
+
+    # 2. Disabled status bar silences --statusline
+    assert run_cli(["status-bar", "--disable"], cwd=work_dir, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    sl_stdin_disabled = io.StringIO(json.dumps({"workspace": {"current_dir": str(work_dir)}}))
+    out_sl_disabled = NonTTYBuffer()
+    assert (
+        run_cli(
+            ["status-bar", "--statusline"],
+            cwd=tmp_path,
+            env=env,
+            stdin_stream=sl_stdin_disabled,
+            stdout_stream=out_sl_disabled,
+        )
+        == EXIT_OK
+    )
+    assert out_sl_disabled.getvalue() == ""
+    assert run_cli(["status-bar", "--enable"], cwd=work_dir, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+
+    # 3. Antigravity PreInvocation --hook: invocationNum=0 uses modelName, invocationNum=2 debounces
+    hook_0 = io.StringIO(
+        json.dumps(
+            {
+                "workspacePaths": [str(work_dir)],
+                "invocationNum": 0,
+                "modelName": "gemini-4-neon-high",
+            }
+        )
+    )
+    out_hook_0 = NonTTYBuffer()
+    assert run_cli(["status-bar", "--hook"], cwd=tmp_path, env=env, stdin_stream=hook_0, stdout_stream=out_hook_0) == EXIT_OK
+    res_0 = json.loads(out_hook_0.getvalue())
+    assert len(res_0["injectSteps"]) == 1
+    assert "antigravity/gemini-4-neon-high" in res_0["injectSteps"][0]["ephemeralMessage"]
+
+    hook_2 = io.StringIO(
+        json.dumps(
+            {
+                "workspacePaths": [str(work_dir)],
+                "invocationNum": 2,
+                "modelName": "gemini-4-neon-high",
+            }
+        )
+    )
+    out_hook_2 = NonTTYBuffer()
+    assert run_cli(["status-bar", "--hook"], cwd=tmp_path, env=env, stdin_stream=hook_2, stdout_stream=out_hook_2) == EXIT_OK
+    assert json.loads(out_hook_2.getvalue()) == {"injectSteps": []}
+
+    # 4. modelName="auto" falls back cleanly to "gemini" rather than printing "antigravity/auto"
+    hook_auto = io.StringIO(
+        json.dumps(
+            {
+                "workspacePaths": [str(work_dir)],
+                "invocationNum": 0,
+                "modelName": "auto",
+            }
+        )
+    )
+    out_hook_auto = NonTTYBuffer()
+    assert run_cli(["status-bar", "--hook"], cwd=tmp_path, env=env, stdin_stream=hook_auto, stdout_stream=out_hook_auto) == EXIT_OK
+    res_auto = json.loads(out_hook_auto.getvalue())
+    assert "antigravity/gemini" in res_auto["injectSteps"][0]["ephemeralMessage"]
+    assert "antigravity/auto" not in res_auto["injectSteps"][0]["ephemeralMessage"]
 
 
 def test_local_unbound_repo_never_leaks_to_bridge_cli_or_mcp(tmp_path: Path) -> None:

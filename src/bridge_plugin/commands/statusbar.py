@@ -582,8 +582,9 @@ def handle_status_bar(
 ) -> int:
     """CLI handler for `brg status-bar` / `brg statusbar` / `brg banner`."""
     hook_mode = bool(getattr(args, "hook", False))
+    statusline_mode = bool(getattr(args, "statusline", False))
     hook_payload: dict[str, Any] = {}
-    if hook_mode:
+    if hook_mode or statusline_mode:
         in_stream = stdin_stream if stdin_stream is not None else sys.stdin
         try:
             if not (hasattr(in_stream, "isatty") and in_stream.isatty()):
@@ -598,9 +599,16 @@ def handle_status_bar(
     cwd_override = getattr(args, "cwd", None)
     if not cwd_override and hook_payload:
         ws_paths = hook_payload.get("workspacePaths")
+        ws_obj = hook_payload.get("workspace")
         if isinstance(ws_paths, list) and ws_paths and isinstance(ws_paths[0], str) and ws_paths[0].strip():
             cwd_override = ws_paths[0].strip()
-        elif isinstance(hook_payload.get("cwd"), str) and hook_payload["cwd"].strip():
+        elif isinstance(ws_obj, dict):
+            for ws_key in ("current_dir", "project_dir"):
+                ws_val = ws_obj.get(ws_key)
+                if isinstance(ws_val, str) and ws_val.strip():
+                    cwd_override = ws_val.strip()
+                    break
+        if not cwd_override and isinstance(hook_payload.get("cwd"), str) and hook_payload["cwd"].strip():
             cwd_override = hook_payload["cwd"].strip()
 
     if cwd_override:
@@ -628,6 +636,28 @@ def handle_status_bar(
     model_arg = getattr(args, "model", None)
     agent_arg = getattr(args, "agent", None)
     force_flag = bool(getattr(args, "force", False))
+
+    if statusline_mode:
+        agent_arg = agent_arg or "claude"
+        if not model_arg and hook_payload:
+            raw_model = hook_payload.get("model")
+            if isinstance(raw_model, dict):
+                cand = str(raw_model.get("id") or raw_model.get("display_name") or "").strip()
+            elif isinstance(raw_model, str):
+                cand = raw_model.strip()
+            else:
+                cand = ""
+            if cand:
+                model_arg = cand
+    elif hook_mode and hook_payload:
+        if any(k in hook_payload for k in ("workspacePaths", "transcriptPath", "invocationNum", "hookEventName")):
+            agent_arg = agent_arg or "antigravity"
+        if not model_arg:
+            raw_model_name = hook_payload.get("modelName")
+            if isinstance(raw_model_name, str):
+                cand = raw_model_name.strip()
+                if cand and cand.lower() != "auto":
+                    model_arg = cand
 
     if enable_flag or disable_flag or show_list or hide_list or only_list or reset_flag:
         enabled_arg: bool | None = None
@@ -664,9 +694,21 @@ def handle_status_bar(
     )
     target_out = stdout_stream or sys.stdout
     if hook_mode:
+        inv_num = hook_payload.get("invocationNum")
+        if isinstance(inv_num, int) and not isinstance(inv_num, bool) and inv_num > 0:
+            target_out.write(json.dumps({"injectSteps": []}) + "\n")
+            target_out.flush()
+            return EXIT_OK
         line_out = str(rendered.get("statusBar") or "")
         inject = [{"ephemeralMessage": line_out}] if line_out else []
         target_out.write(json.dumps({"injectSteps": inject}) + "\n")
+        target_out.flush()
+        return EXIT_OK
+
+    if statusline_mode:
+        line_out = str(rendered.get("statusBar") or "")
+        if line_out:
+            target_out.write(f"{line_out}\n")
         target_out.flush()
         return EXIT_OK
 

@@ -162,26 +162,56 @@ def test_setup_claude_removes_its_copies_when_the_plugin_is_enabled(tmp_path: Pa
     assert run_cli(["setup", "claude", "--global"], cwd=tmp_path, env=env, stdout_stream=out) == EXIT_OK
     payload = json.loads(out.getvalue())
     assert payload["claudePlugin"] == "enabled"
+    assert payload["claudeStatusLine"] == "configured"
 
     cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
     commands = [h["command"] for evt in cfg.get("hooks", {}).values() for g in evt for h in g.get("hooks", [])]
     assert not any("brg guard" in c for c in commands)
     assert "/custom/keep-me" in commands
+    assert cfg["statusLine"] == {
+        "type": "command",
+        "command": "brg status-bar --statusline",
+        "padding": 0,
+    }
     assert not (home / ".claude" / "skills" / "bridge-cli").exists()
     assert (home / ".claude" / "skills" / "my-skill" / "SKILL.md").is_file()
+
+    # Re-running setup is idempotent on statusLine
+    out_2 = NonTTYBuffer()
+    assert run_cli(["setup", "claude", "--global"], cwd=tmp_path, env=env, stdout_stream=out_2) == EXIT_OK
+    assert json.loads(out_2.getvalue())["claudeStatusLine"] == "configured"
 
 
 def test_setup_claude_writes_hooks_with_timeouts_without_the_plugin(tmp_path: Path) -> None:
     home, env = _fake_home_with_plugin(tmp_path, enabled=False)
     out = NonTTYBuffer()
     assert run_cli(["setup", "claude", "--global"], cwd=tmp_path, env=env, stdout_stream=out) == EXIT_OK
+    payload = json.loads(out.getvalue())
+    assert payload["claudeStatusLine"] == "configured"
     cfg = json.loads((home / ".claude" / "settings.json").read_text(encoding="utf-8"))
     guard_hooks = [
         h for evt in cfg["hooks"].values() for g in evt for h in g.get("hooks", []) if "brg guard" in h["command"]
     ]
     assert len(guard_hooks) == 2
     assert all(isinstance(h.get("timeout"), int) for h in guard_hooks)
+    assert cfg["statusLine"]["command"] == "brg status-bar --statusline"
     assert (home / ".claude" / "skills" / "bridge-cli" / "SKILL.md").is_file()
+
+
+def test_setup_claude_preserves_custom_user_statusline(tmp_path: Path) -> None:
+    home, env = _fake_home_with_plugin(tmp_path, enabled=True)
+    settings = home / ".claude" / "settings.json"
+    cfg = json.loads(settings.read_text(encoding="utf-8"))
+    custom_sl = {"type": "command", "command": "/Users/dev/my-custom-statusline.sh", "padding": 2}
+    cfg["statusLine"] = custom_sl
+    settings.write_text(json.dumps(cfg), encoding="utf-8")
+
+    out = NonTTYBuffer()
+    assert run_cli(["setup", "claude", "--global"], cwd=tmp_path, env=env, stdout_stream=out) == EXIT_OK
+    payload = json.loads(out.getvalue())
+    assert payload["claudeStatusLine"] == "preserved_existing"
+    after = json.loads(settings.read_text(encoding="utf-8"))
+    assert after["statusLine"] == custom_sl
 
 
 def test_readme_does_not_tell_users_to_install_both() -> None:

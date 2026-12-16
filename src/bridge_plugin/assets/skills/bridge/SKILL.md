@@ -98,6 +98,7 @@ brg tasks verify <taskId> "Verified PKCE token exchange in vitest suite (14/14 p
 brg release --all
 brg handoff "Completed PKCE flow; ready for staging review"
 ```
+- **Turn Status Bar (`[BRIDGE │ ...]`):** Claude Code renders the bar natively in its footer (`statusLine` via `brg status-bar --statusline`), and Antigravity installs an always-on plugin rule (`plugins/bridge/rules/AGENTS.md`) to echo the `PreInvocation` line. On harnesses without deterministic UI rendering (Cursor, Codex, or chat-only workflows), echo the latest `[BRIDGE │ ...]` line verbatim at the end of each reply whenever present in context (skip if disabled/absent).
 
 ---
 

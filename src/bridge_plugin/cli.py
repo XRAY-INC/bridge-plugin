@@ -227,6 +227,7 @@ def build_parser() -> argparse.ArgumentParser:
         sb_p.add_argument("--force", action="store_true", default=False, help="Render line even if status bar is disabled.")
         sb_p.add_argument("--text", action="store_true", default=False, help="Always emit single-line status bar text even in non-TTY subshells.")
         sb_p.add_argument("--hook", action="store_true", default=False, help="Read hook payload from stdin (workspacePaths/cwd) and emit PreInvocation JSON ({injectSteps:[{ephemeralMessage:...}]}).")
+        sb_p.add_argument("--statusline", action="store_true", default=False, help="Read Claude Code statusLine JSON payload from stdin (workspace.current_dir/cwd, model) and emit a single status bar line.")
         sb_p.add_argument("--json", action="store_true", default=False)
 
     context_p = subparsers.add_parser(
