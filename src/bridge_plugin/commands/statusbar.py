@@ -324,7 +324,7 @@ def save_status_bar_config(
     }
 
 
-DEFAULT_AUTH_HEALTH_TTL_SECONDS = 14400
+DEFAULT_AUTH_HEALTH_TTL_SECONDS = 1800
 
 
 def _maybe_probe_auth_health(

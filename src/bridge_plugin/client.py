@@ -84,6 +84,8 @@ class BridgeClient:
             headers["x-api-key"] = key
         if self.config.organization_id and not anonymous:
             headers["x-organization-id"] = self.config.organization_id.strip()
+        if self.config.is_work_context and self.config.repository and not anonymous:
+            headers["x-bridge-repo"] = self.config.repository.strip()
         if idempotency_key:
             headers["x-idempotency-key"] = idempotency_key
         if extra_headers:
