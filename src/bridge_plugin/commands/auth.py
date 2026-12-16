@@ -1142,6 +1142,31 @@ def _install_skill_bundle(skills_root: Path, files_written: list[str]) -> None:
         files_written.append(str(dest))
 
 
+_DEFAULT_ANTIGRAVITY_STATUSBAR_RULE = (
+    "# Bridge Turn Status Bar\n\n"
+    "When a `[BRIDGE │ ...]` status line is present in your turn context (injected by a "
+    "`PreInvocation` hook), echo the latest `[BRIDGE │ ...]` line verbatim on its own final "
+    "line at the end of every reply.\n\n"
+    "- Only echo a `[BRIDGE │ ...]` line that was actually injected into this turn's context; "
+    "if none is present (for example, the user disabled the status bar with "
+    "`brg status-bar --disable` or `brg disable`), do not invent or print one.\n"
+)
+
+
+def _install_antigravity_rules(plugin_root: Path, files_written: list[str]) -> None:
+    """Install the always-on Bridge status-bar rule into Antigravity's plugin rules/ directory."""
+    rule_src = _package_asset_path("rules", "AGENTS.md")
+    content = (
+        rule_src.read_text(encoding="utf-8")
+        if rule_src and rule_src.is_file()
+        else _DEFAULT_ANTIGRAVITY_STATUSBAR_RULE
+    )
+    dest = plugin_root / "rules" / "AGENTS.md"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(content, encoding="utf-8")
+    files_written.append(str(dest))
+
+
 CLAUDE_POST_GUARD_MATCHER = "WebFetch|WebSearch|mcp__.*|Bash|Read"
 GUARD_HOOK_TIMEOUT_SECONDS = 30
 
@@ -1490,6 +1515,47 @@ def _ensure_posttooluse_guard_hook(
     files_written.append(str(hooks_file))
 
 
+def _ensure_claude_statusline(
+    settings_path: Path,
+    statusbar_cmd: str,
+    files_written: list[str],
+    report: dict[str, Any],
+) -> None:
+    """Configure Claude Code's native footer `statusLine` if unset or already Bridge-managed."""
+    existing: dict[str, Any] = {}
+    if settings_path.is_file():
+        try:
+            loaded = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except Exception:
+            existing = {}
+
+    existing_sl = existing.get("statusLine")
+    is_bridge_managed = (
+        existing_sl is None
+        or existing_sl == {}
+        or (
+            isinstance(existing_sl, dict)
+            and "status-bar" in str(existing_sl.get("command") or "")
+        )
+    )
+    if not is_bridge_managed:
+        report["claudeStatusLine"] = "preserved_existing"
+        return
+
+    existing["statusLine"] = {
+        "type": "command",
+        "command": f"{statusbar_cmd} --statusline",
+        "padding": 0,
+    }
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    _write_json_atomic(settings_path, existing)
+    if str(settings_path) not in files_written:
+        files_written.append(str(settings_path))
+    report["claudeStatusLine"] = "configured"
+
+
 def _setup_global_machine(
     home_dir: Path,
     files_written: list[str],
@@ -1526,6 +1592,7 @@ def _setup_global_machine(
             files_written.append(str(hooks_dest))
 
         _install_skill_bundle(plugin_root / "skills", files_written)
+        _install_antigravity_rules(plugin_root, files_written)
         _ensure_pretooluse_guard_hook(
             home_dir / ".gemini" / "config" / "hooks.json",
             guard_cmd,
@@ -1592,6 +1659,7 @@ def _setup_global_machine(
                 files_written,
                 default_matcher=CLAUDE_POST_GUARD_MATCHER,
             )
+        _ensure_claude_statusline(claude_settings, statusbar_cmd, files_written, report)
 
     if target_filter in ("all", "machine", "cursor"):
         _install_skill_bundle(home_dir / ".cursor" / "skills", files_written)

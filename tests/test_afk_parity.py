@@ -414,10 +414,15 @@ def test_setup_machine_installs_global_harnesses(tmp_path: Path) -> None:
     assert res["ok"] is True
     assert res["globalScope"] is True
 
-    # 1. PreToolUse and PreInvocation/UserPromptSubmit status-bar hooks point to brg
+    # 1. PreToolUse and PreInvocation/UserPromptSubmit/statusLine status-bar hooks point to brg
     claude_cfg = json.loads(claude_settings.read_text(encoding="utf-8"))
     assert "brg guard" in claude_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
     assert "status-bar --text" in claude_cfg["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"]
+    assert claude_cfg["statusLine"] == {
+        "type": "command",
+        "command": f"{bin_dir / 'brg'} status-bar --statusline",
+        "padding": 0,
+    }
 
     agy_cfg = json.loads(agy_hooks.read_text(encoding="utf-8"))
     assert "brg guard" in agy_cfg["bridge-guard"]["PreToolUse"][0]["hooks"][0]["command"]
@@ -430,8 +435,10 @@ def test_setup_machine_installs_global_harnesses(tmp_path: Path) -> None:
     mcp_cfg = json.loads(agy_mcp.read_text(encoding="utf-8"))
     assert "bridge_bridge-mcp" in mcp_cfg["mcpServers"]
 
-    # 3. Global Antigravity plugin & Claude/Cursor/Codex skills are installed with full SKILL.md content
+    # 3. Global Antigravity plugin (including always-on rules/AGENTS.md) & Claude/Cursor/Codex skills are installed
     assert (fake_home / ".gemini" / "config" / "plugins" / "bridge" / "plugin.json").is_file()
+    agy_rule = (fake_home / ".gemini" / "config" / "plugins" / "bridge" / "rules" / "AGENTS.md").read_text(encoding="utf-8")
+    assert "[BRIDGE │ ...]" in agy_rule
     afk_skill = (
         fake_home / ".gemini" / "config" / "plugins" / "bridge" / "skills" / "bridge-afk" / "SKILL.md"
     ).read_text(encoding="utf-8")
@@ -632,6 +639,257 @@ def test_status_bar_disable_silences_text_and_hook_outputs(tmp_path: Path) -> No
     assert "[BRIDGE │" in enabled_line
     assert "Default-on Bridge Status Bar" not in enabled_line
     assert "include this line" not in enabled_line
+
+
+def test_status_bar_claude_statusline_and_hook_debounce(tmp_path: Path) -> None:
+    """Verify `--statusline` parses Claude Code stdin JSON and `--hook` debounces repeated PreInvocation calls."""
+    creds_path = tmp_path / "creds.json"
+    env = {
+        "BRIDGE_API_KEY": "xrkey_v1.work_token",
+        "BRIDGE_CREDENTIALS_PATH": str(creds_path),
+    }
+    work_dir = tmp_path / "Acme_Statusline"
+    work_dir.mkdir()
+    _init_git_repo(work_dir)
+    assert (
+        run_cli(
+            ["init", "--org", "org_acme", "--repo", "acme/bridge", "--no-setup"],
+            cwd=work_dir,
+            env=env,
+            stdout_stream=NonTTYBuffer(),
+        )
+        == EXIT_OK
+    )
+
+    # 1. Claude Code native statusLine stdin payload (non-TTY, ignores --json)
+    sl_stdin = io.StringIO(
+        json.dumps(
+            {
+                "workspace": {"current_dir": str(work_dir)},
+                "model": {"id": "claude-sonnet-4-6", "display_name": "Sonnet 4.6"},
+            }
+        )
+    )
+    out_sl = NonTTYBuffer()
+    assert (
+        run_cli(
+            ["status-bar", "--statusline", "--json"],
+            cwd=tmp_path,
+            env=env,
+            stdin_stream=sl_stdin,
+            stdout_stream=out_sl,
+        )
+        == EXIT_OK
+    )
+    sl_text = out_sl.getvalue()
+    assert sl_text.startswith("[BRIDGE │ WORK:org_acme │ acme/bridge:")
+    assert "claude/claude-sonnet-4-6" in sl_text
+    assert sl_text.count("\n") == 1
+
+    # 2. Disabled status bar silences --statusline
+    assert run_cli(["status-bar", "--disable"], cwd=work_dir, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+    sl_stdin_disabled = io.StringIO(json.dumps({"workspace": {"current_dir": str(work_dir)}}))
+    out_sl_disabled = NonTTYBuffer()
+    assert (
+        run_cli(
+            ["status-bar", "--statusline"],
+            cwd=tmp_path,
+            env=env,
+            stdin_stream=sl_stdin_disabled,
+            stdout_stream=out_sl_disabled,
+        )
+        == EXIT_OK
+    )
+    assert out_sl_disabled.getvalue() == ""
+    assert run_cli(["status-bar", "--enable"], cwd=work_dir, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+
+    # 3. Antigravity PreInvocation --hook: invocationNum=0 uses modelName, invocationNum=2 debounces
+    hook_0 = io.StringIO(
+        json.dumps(
+            {
+                "workspacePaths": [str(work_dir)],
+                "invocationNum": 0,
+                "modelName": "gemini-4-neon-high",
+            }
+        )
+    )
+    out_hook_0 = NonTTYBuffer()
+    assert run_cli(["status-bar", "--hook"], cwd=tmp_path, env=env, stdin_stream=hook_0, stdout_stream=out_hook_0) == EXIT_OK
+    res_0 = json.loads(out_hook_0.getvalue())
+    assert len(res_0["injectSteps"]) == 1
+    assert "antigravity/gemini-4-neon-high" in res_0["injectSteps"][0]["ephemeralMessage"]
+
+    hook_2 = io.StringIO(
+        json.dumps(
+            {
+                "workspacePaths": [str(work_dir)],
+                "invocationNum": 2,
+                "modelName": "gemini-4-neon-high",
+            }
+        )
+    )
+    out_hook_2 = NonTTYBuffer()
+    assert run_cli(["status-bar", "--hook"], cwd=tmp_path, env=env, stdin_stream=hook_2, stdout_stream=out_hook_2) == EXIT_OK
+    assert json.loads(out_hook_2.getvalue()) == {"injectSteps": []}
+
+    # 4. modelName="auto" falls back cleanly to "gemini" rather than printing "antigravity/auto"
+    hook_auto = io.StringIO(
+        json.dumps(
+            {
+                "workspacePaths": [str(work_dir)],
+                "invocationNum": 0,
+                "modelName": "auto",
+            }
+        )
+    )
+    out_hook_auto = NonTTYBuffer()
+    assert run_cli(["status-bar", "--hook"], cwd=tmp_path, env=env, stdin_stream=hook_auto, stdout_stream=out_hook_auto) == EXIT_OK
+    res_auto = json.loads(out_hook_auto.getvalue())
+    assert "antigravity/gemini" in res_auto["injectSteps"][0]["ephemeralMessage"]
+    assert "antigravity/auto" not in res_auto["injectSteps"][0]["ephemeralMessage"]
+
+
+def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> None:
+    """Verify `brg status-bar` surfaces cached update availability across modes and `refresh_version_cache` stays anonymous."""
+    import time
+    from bridge_plugin.commands.version import (
+        UPDATE_COMMAND_HINT,
+        get_cached_update_status,
+        get_version_cache_path,
+        refresh_version_cache,
+    )
+    from bridge_plugin.config import resolve_config
+
+    cache_dir = tmp_path / "cache"
+    env = {
+        "BRIDGE_CREDENTIALS_PATH": str(tmp_path / "creds.json"),
+        "BRIDGE_CACHE_DIR": str(cache_dir),
+    }
+    work_dir = tmp_path / "Update_Repo"
+    work_dir.mkdir()
+    _init_git_repo(work_dir)
+    cfg = resolve_config(cwd=work_dir, env=env)
+    cache_path = get_version_cache_path(cfg)
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+
+    # 1. Newer version cached -> renders ⬆️ update:v0.9.9 in --text, --statusline, --hook, and --json
+    now_ts = time.time()
+    cache_path.write_text(
+        json.dumps({"checkedAt": now_ts, "lastAttemptAt": now_ts, "latestVersion": "0.9.9", "source": "github"}),
+        encoding="utf-8",
+    )
+
+    out_json = NonTTYBuffer()
+    assert run_cli(["status-bar", "--json"], cwd=work_dir, env=env, stdout_stream=out_json) == EXIT_OK
+    sb_json = json.loads(out_json.getvalue())
+    assert sb_json["updateAvailable"] is True
+    assert sb_json["updateRequired"] is False
+    assert sb_json["latestPluginVersion"] == "0.9.9"
+    assert sb_json["updateCommand"] == UPDATE_COMMAND_HINT
+    assert "⬆️ update:v0.9.9" in sb_json["statusBar"]
+
+    out_text = NonTTYBuffer()
+    assert run_cli(["status-bar", "--text"], cwd=work_dir, env=env, stdout_stream=out_text) == EXIT_OK
+    assert "⬆️ update:v0.9.9" in out_text.getvalue()
+
+    out_sl = NonTTYBuffer()
+    assert (
+        run_cli(
+            ["status-bar", "--statusline"],
+            cwd=tmp_path,
+            env=env,
+            stdin_stream=io.StringIO(json.dumps({"workspace": {"current_dir": str(work_dir)}})),
+            stdout_stream=out_sl,
+        )
+        == EXIT_OK
+    )
+    assert "⬆️ update:v0.9.9" in out_sl.getvalue()
+
+    out_hook = NonTTYBuffer()
+    assert (
+        run_cli(
+            ["status-bar", "--hook"],
+            cwd=tmp_path,
+            env=env,
+            stdin_stream=io.StringIO(json.dumps({"workspacePaths": [str(work_dir)], "invocationNum": 0})),
+            stdout_stream=out_hook,
+        )
+        == EXIT_OK
+    )
+    assert "⬆️ update:v0.9.9" in json.loads(out_hook.getvalue())["injectSteps"][0]["ephemeralMessage"]
+
+    # 2. --hide update suppresses the segment while preserving JSON telemetry
+    out_hidden = NonTTYBuffer()
+    assert run_cli(["status-bar", "--hide", "update", "--json"], cwd=work_dir, env=env, stdout_stream=out_hidden) == EXIT_OK
+    hidden_res = json.loads(out_hidden.getvalue())
+    assert "⬆️ update:" not in hidden_res["statusBar"]
+    assert hidden_res["rendered"]["updateAvailable"] is True
+    assert run_cli(["status-bar", "--reset"], cwd=work_dir, env=env, stdout_stream=NonTTYBuffer()) == EXIT_OK
+
+    # 3. Cached minVersion higher than installed -> renders (required)
+    cache_path.write_text(
+        json.dumps(
+            {
+                "checkedAt": now_ts,
+                "lastAttemptAt": now_ts,
+                "latestVersion": "1.0.0",
+                "minVersion": "1.0.0",
+                "source": "github+server",
+            }
+        ),
+        encoding="utf-8",
+    )
+    out_req = NonTTYBuffer()
+    assert run_cli(["status-bar", "--json"], cwd=work_dir, env=env, stdout_stream=out_req) == EXIT_OK
+    req_res = json.loads(out_req.getvalue())
+    assert req_res["updateRequired"] is True
+    assert "⬆️ update:v1.0.0 (required)" in req_res["statusBar"]
+
+    # 4. Same or older cached version -> omits update segment completely
+    for ver in ("0.9.1", "0.8.0"):
+        cache_path.write_text(
+            json.dumps({"checkedAt": now_ts, "lastAttemptAt": now_ts, "latestVersion": ver, "source": "github"}),
+            encoding="utf-8",
+        )
+        out_cur = NonTTYBuffer()
+        assert run_cli(["status-bar", "--json"], cwd=work_dir, env=env, stdout_stream=out_cur) == EXIT_OK
+        cur_res = json.loads(out_cur.getvalue())
+        assert cur_res["updateAvailable"] is False
+        assert cur_res["updateCommand"] is None
+        assert "update:" not in cur_res["statusBar"]
+
+    # 5. refresh_version_cache uses anonymous HTTP (zero auth/org headers) & failing transport backs off
+    seen_headers: list[set[str]] = []
+
+    def ok_transport(req: Any, _timeout: float) -> tuple[int, bytes]:
+        seen_headers.append({k.lower() for k in req.headers})
+        if "plugin.json" in req.full_url:
+            return 200, json.dumps({"version": "0.9.9"}).encode("utf-8")
+        return 200, json.dumps({"data": {"version": "1.0.0", "contractVersion": "v1"}}).encode("utf-8")
+
+    refreshed = refresh_version_cache(cfg, transport=ok_transport)
+    assert refreshed["latestVersion"] == "0.9.9"
+    assert refreshed["updateAvailable"] is True
+    assert refreshed["stale"] is False
+    assert seen_headers
+    for hdrs in seen_headers:
+        assert "authorization" not in hdrs and "x-api-key" not in hdrs and "x-organization-id" not in hdrs
+
+    def fail_transport(_req: Any, _timeout: float) -> tuple[int, bytes]:
+        raise OSError("offline")
+
+    after_fail = refresh_version_cache(cfg, transport=fail_transport)
+    assert after_fail["latestVersion"] == "0.9.9"
+    assert after_fail["stale"] is False
+
+    # 6. `brg version --refresh-cache` exits 0 cleanly
+    out_rc = NonTTYBuffer()
+    assert (
+        run_cli(["version", "--refresh-cache"], cwd=work_dir, env=env, stdout_stream=out_rc, transport=ok_transport)
+        == EXIT_OK
+    )
+    assert out_rc.getvalue() == ""
+    assert get_cached_update_status(cfg)["latestVersion"] == "0.9.9"
 
 
 def test_local_unbound_repo_never_leaks_to_bridge_cli_or_mcp(tmp_path: Path) -> None:

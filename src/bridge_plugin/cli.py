@@ -207,6 +207,12 @@ def build_parser() -> argparse.ArgumentParser:
         "version",
         help="Show this plugin's version and the Bridge server's (GET /api/v1/version), and warn when they don't match.",
     )
+    version_p.add_argument(
+        "--refresh-cache",
+        action="store_true",
+        default=False,
+        help="Refresh the local plugin update-check cache silently and exit.",
+    )
     version_p.add_argument("--json", action="store_true", default=False)
 
     for sb_cmd in ("status-bar", "statusbar", "banner"):
@@ -216,7 +222,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         sb_p.add_argument("--enable", action="store_true", default=False, help="Enable the status bar globally.")
         sb_p.add_argument("--disable", action="store_true", default=False, help="Disable the status bar globally.")
-        sb_p.add_argument("--show", action="append", help="Show specific segments (scope,repo,git,user,agent,model,task,leases,savepoints,frozen,spool).")
+        sb_p.add_argument("--show", action="append", help="Show specific segments (scope,repo,git,user,agent,model,task,leases,savepoints,frozen,spool,update).")
         sb_p.add_argument("--hide", action="append", help="Hide specific segments.")
         sb_p.add_argument("--only", help="Show only the specified comma-separated segments.")
         sb_p.add_argument("--reset", action="store_true", default=False, help="Reset all segments to default visible.")
@@ -227,6 +233,7 @@ def build_parser() -> argparse.ArgumentParser:
         sb_p.add_argument("--force", action="store_true", default=False, help="Render line even if status bar is disabled.")
         sb_p.add_argument("--text", action="store_true", default=False, help="Always emit single-line status bar text even in non-TTY subshells.")
         sb_p.add_argument("--hook", action="store_true", default=False, help="Read hook payload from stdin (workspacePaths/cwd) and emit PreInvocation JSON ({injectSteps:[{ephemeralMessage:...}]}).")
+        sb_p.add_argument("--statusline", action="store_true", default=False, help="Read Claude Code statusLine JSON payload from stdin (workspace.current_dir/cwd, model) and emit a single status bar line.")
         sb_p.add_argument("--json", action="store_true", default=False)
 
     context_p = subparsers.add_parser(
