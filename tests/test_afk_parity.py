@@ -647,6 +647,7 @@ def test_status_bar_claude_statusline_and_hook_debounce(tmp_path: Path) -> None:
     env = {
         "BRIDGE_API_KEY": "xrkey_v1.work_token",
         "BRIDGE_CREDENTIALS_PATH": str(creds_path),
+        "BRIDGE_OFFLINE": "1",
     }
     work_dir = tmp_path / "Acme_Statusline"
     work_dir.mkdir()
