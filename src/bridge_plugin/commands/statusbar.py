@@ -29,6 +29,7 @@ from ..runtime import (
     detect_runtime_context,
     emit_output,
 )
+from .selfupdate import updated_notice
 from .version import get_cached_update_status, maybe_trigger_background_version_check
 
 ALL_STATUS_SEGMENTS: tuple[str, ...] = (
@@ -595,7 +596,10 @@ def render_status_bar(
 
     update_info = get_cached_update_status(config)
     maybe_trigger_background_version_check(config, status=update_info)
-    if segs.get("update", True) and update_info["updateAvailable"] and update_info["targetVersion"]:
+    just_updated = updated_notice(config) if segs.get("update", True) else None
+    if just_updated:
+        parts.append(just_updated)
+    elif segs.get("update", True) and update_info["updateAvailable"] and update_info["targetVersion"]:
         if update_info["updateRequired"]:
             parts.append(f"⬆️ update:v{update_info['targetVersion']} (required)")
         else:
@@ -677,6 +681,7 @@ def render_status_bar(
         "updateAvailable": update_info["updateAvailable"],
         "updateRequired": update_info["updateRequired"],
         "updateCommand": update_info["updateCommand"],
+        "updatedNotice": just_updated,
         "segments": segs,
         "statusBar": status_bar_out,
         "line": rendered_line,

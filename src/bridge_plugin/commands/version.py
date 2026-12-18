@@ -21,7 +21,7 @@ SUPPORTED_CONTRACT_VERSIONS = ("v1",)
 PLUGIN_UPDATE_MANIFEST_URL = "https://raw.githubusercontent.com/XRAY-INC/bridge-plugin/main/.claude-plugin/plugin.json"
 UPDATE_CHECK_TTL_SECONDS = 6 * 3600
 UPDATE_CHECK_FAIL_BACKOFF_SECONDS = 15 * 60
-UPDATE_COMMAND_HINT = "curl -fsSL https://bridge.xray.tech/install.sh | sh"
+UPDATE_COMMAND_HINT = "brg self-update"
 
 
 def _version_tuple(raw: str) -> tuple[int, ...]:
@@ -271,8 +271,7 @@ def check_server_version(server: dict[str, Any], plugin_version: str = __version
         compatible = False
         warnings.append(
             f"This plugin is {plugin_version}; the server needs at least {minimum}. "
-            "Update with `uv tool install --force git+https://github.com/XRAY-INC/bridge-plugin.git` "
-            "and `/plugin update bridge@bridge-plugin`."
+            "Update with `brg self-update --yes` (reinstalls the CLI and refreshes the Claude Code plugin)."
         )
     contract = server.get("contractVersion")
     if contract and contract not in SUPPORTED_CONTRACT_VERSIONS:

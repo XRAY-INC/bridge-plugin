@@ -67,6 +67,7 @@ from .commands.seam import (
     handle_seam_log,
     handle_seam_retract,
 )
+from .commands.selfupdate import handle_self_update
 from .commands.statusbar import handle_status_bar
 from .commands.version import handle_version
 from .commands.tasks import (
@@ -215,6 +216,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     version_p.add_argument("--json", action="store_true", default=False)
 
+    su_p = subparsers.add_parser(
+        "self-update",
+        help="Update bridge-plugin (uv tool / pipx install) to the latest release and refresh the Claude Code plugin.",
+    )
+    su_p.add_argument("--check", action="store_true", default=False, help="Show what would be updated and exit.")
+    su_p.add_argument("--yes", "-y", action="store_true", default=False, help="Apply without asking.")
+    su_p.add_argument("--auto", action="store_true", default=False, help=argparse.SUPPRESS)
+    su_p.add_argument("--background", action="store_true", default=False, help=argparse.SUPPRESS)
+    su_p.add_argument("--json", action="store_true", default=False)
+
     for sb_cmd in ("status-bar", "statusbar", "banner"):
         sb_p = subparsers.add_parser(
             sb_cmd,
@@ -308,6 +319,21 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help="Configure global machine harnesses (~/.claude, ~/.gemini, ~/.cursor, ~/.agents).",
+    )
+    setup_p.add_argument(
+        "--no-auto-update",
+        dest="auto_update",
+        action="store_const",
+        const=False,
+        default=None,
+        help="Turn off automatic background updates (credentials.json autoUpdate=false); changes only this setting.",
+    )
+    setup_p.add_argument(
+        "--auto-update",
+        dest="auto_update",
+        action="store_const",
+        const=True,
+        help="Turn automatic background updates back on; changes only this setting.",
     )
     setup_p.add_argument("--json", action="store_true", default=False)
 
@@ -1030,6 +1056,15 @@ def run_cli(
 
     if cmd == "version":
         return handle_version(args, config, client, force_json=force_json, stdout_stream=stdout_stream)
+
+    if cmd == "self-update":
+        return handle_self_update(
+            args,
+            config,
+            force_json=force_json,
+            stdin_stream=stdin_stream,
+            stdout_stream=stdout_stream,
+        )
 
     if cmd in ("status-bar", "statusbar", "banner"):
         return handle_status_bar(

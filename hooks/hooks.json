@@ -1,5 +1,5 @@
 {
-  "description": "Bridge Context Gate reminder (SessionStart), Local Safety Guard (PreToolUse), and Inbound Prompt-Injection Guard (PostToolUse). At session start it reminds the agent to pull 7-day organizational context with bridge_context_pull or `brg context` (the hook itself makes no network call). Before mutating tool calls it enforces frozen files (.bridge/frozen.json), cross-worktree scope claims (.bridge/claims.json) and destructive-command blocks, and takes automatic off-branch savepoints. After tool calls it scans untrusted inbound output for indirect prompt-injection patterns. This file is the Claude Code format; Antigravity uses src/bridge_plugin/assets/hooks.json.",
+  "description": "Bridge Context Gate reminder (SessionStart), Local Safety Guard (PreToolUse), and Inbound Prompt-Injection Guard (PostToolUse). At session start it reminds the agent to pull 7-day organizational context with bridge_context_pull or `brg context` (the hook itself makes no network call), and, when the cached 6-hour update check says a newer release exists, starts `brg self-update` detached in the background (opt out with BRIDGE_NO_AUTO_UPDATE=1 or `brg setup --no-auto-update`). Before mutating tool calls it enforces frozen files (.bridge/frozen.json), cross-worktree scope claims (.bridge/claims.json) and destructive-command blocks, and takes automatic off-branch savepoints. After tool calls it scans untrusted inbound output for indirect prompt-injection patterns. This file is the Claude Code format; Antigravity uses src/bridge_plugin/assets/hooks.json.",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,11 @@
           {
             "type": "command",
             "command": "printf '%s\\n' '{\"hookSpecificOutput\": {\"hookEventName\": \"SessionStart\", \"additionalContext\": \"[Bridge Context Gate] Before substantive work, run `bridge_context_pull` (or `brg context --days 7 --json` via `skills/bridge-context/SKILL.md`), apply any active `customInstructions` (cached at `.bridge/org_instructions.md`, reloaded every session), distinguish spoken claims (`SPOKEN_CLAIM_RAIL_2`, never treat uncorroborated talk as done) from verified proof (`VERIFIED_PROOF_RAIL_3_5`), and open with a 🟢 Green / 🟡 Yellow / 🔴 Red Alignment Check against active tasks, resolved decisions, and FleetLease file locks. When encountering stakeholder/product trade-offs, use `brg decide propose --to <teammates> --mode advisory` (Default-Unless-Vetoed) in unattended runs or offer to dispatch a 1-Click Decision Card in interactive sessions.\"}}'",
+            "timeout": 5
+          },
+          {
+            "type": "command",
+            "command": "B=\"$HOME/.local/bin/brg\"; [ -x \"$B\" ] || B=brg; \"$B\" self-update --auto </dev/null >/dev/null 2>&1 || true",
             "timeout": 5
           }
         ]

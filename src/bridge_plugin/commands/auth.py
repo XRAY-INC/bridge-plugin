@@ -1698,6 +1698,20 @@ def handle_setup(
     stdout_stream: Any = None,
 ) -> int:
     """Prepare machine or workspace for Bridge (MCP server, SKILL.md bundle, and safety hooks)."""
+    auto_update_flag = getattr(args, "auto_update", None)
+    if auto_update_flag is not None:
+        from .selfupdate import save_auto_update_setting
+
+        saved_path = save_auto_update_setting(config, bool(auto_update_flag))
+        state = "on" if auto_update_flag else "off"
+        emit_output(
+            {"ok": True, "autoUpdate": bool(auto_update_flag), "path": str(saved_path)},
+            f"Automatic Bridge updates turned {state} ({saved_path}).",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_OK
+
     target = str(getattr(args, "target", "all") or "all").strip().lower()
     global_scope = bool(getattr(args, "global_scope", False)) or target in ("all", "machine")
 
