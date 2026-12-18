@@ -25,6 +25,11 @@ classifiers = [
 ]
 dependencies = []
 
+[project.urls]
+Homepage = "https://bridge.xray.tech"
+Repository = "https://github.com/XRAY-INC/bridge-plugin"
+Changelog = "https://github.com/XRAY-INC/bridge-plugin/releases"
+
 [project.optional-dependencies]
 dev = [
   "pytest>=8.0.0",

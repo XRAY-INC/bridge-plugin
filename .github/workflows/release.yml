@@ -8,7 +8,12 @@ name: Release
 #   committed as "chore(release): vX.Y.Z [skip ci]".
 # - Then tag vX.Y.Z is pushed and a GitHub Release with generated notes is created.
 #
-# Manual runs (workflow_dispatch) choose the bump level.
+# - Then, once the repo variable PUBLISH_TO_PYPI is "true", the tag's sdist and
+#   wheel are built with `uv build` and published to PyPI via Trusted Publishing
+#   (OIDC; no stored secrets). Until then the publish job is skipped, not failed.
+#
+# Manual runs (workflow_dispatch) choose the bump level, or set publish_tag to
+# (re)publish an existing tag to PyPI without cutting a new release.
 
 on:
   push:
@@ -20,6 +25,10 @@ on:
         type: choice
         options: [patch, minor, major, none]
         default: patch
+      publish_tag:
+        description: "Only publish this existing tag (e.g. v0.10.0) to PyPI; skips the release job"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -34,8 +43,8 @@ jobs:
     # also stops it, and GITHUB_TOKEN pushes do not start workflows, but a
     # PAT/App token would).
     if: >-
-      github.event_name == 'workflow_dispatch' ||
-      !startsWith(github.event.head_commit.message, 'chore(release):')
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_tag == '') ||
+      (github.event_name == 'push' && !startsWith(github.event.head_commit.message, 'chore(release):'))
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.plan.outputs.version }}
@@ -114,3 +123,42 @@ jobs:
           git tag -a "v${VERSION}" -m "v${VERSION}"
           git push origin "v${VERSION}"
           gh release create "v${VERSION}" --verify-tag --title "v${VERSION}" --generate-notes
+
+  publish:
+    needs: release
+    # Skips cleanly until the PyPI project and trusted publisher exist and the
+    # repo variable PUBLISH_TO_PYPI is set to "true".
+    if: >-
+      always() && vars.PUBLISH_TO_PYPI == 'true' &&
+      (
+        (needs.release.result == 'success' && needs.release.outputs.released == 'true') ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.publish_tag != '')
+      )
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/bridge-plugin/
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.publish_tag || format('v{0}', needs.release.outputs.version) }}
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Check tag matches package version
+        env:
+          TAG: ${{ github.event.inputs.publish_tag || format('v{0}', needs.release.outputs.version) }}
+        run: |
+          python3 scripts/bump_version.py --check
+          test "v$(python3 scripts/bump_version.py --current)" = "${TAG}"
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Publish to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
