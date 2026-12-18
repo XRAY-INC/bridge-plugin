@@ -4,8 +4,22 @@
 #   curl -fsSL https://bridge.xray.tech/install.sh | sh
 #   curl -fsSL https://bridge.xray.tech/install.sh | BRIDGE_API_KEY="xrkey_v1..." sh
 #   curl -fsSL https://bridge.xray.tech/install.sh | sh -s -- --api-key "xrkey_v1..."
+#
+# Install source (BRIDGE_INSTALL_SOURCE):
+#   auto  (default) the package index (PyPI) once INDEX_PUBLISHED=1 below, else the git URL;
+#         if the index install fails, falls back to the git URL
+#   index only the package index
+#   git   only the git URL
+# Update later with: uv tool upgrade bridge-plugin   (or: pipx upgrade bridge-plugin)
 
 set -eu
+
+PACKAGE="bridge-plugin"
+GIT_SPEC="git+https://github.com/XRAY-INC/bridge-plugin.git"
+# Flip to 1 once XRAY owns the PyPI project and the first release is published there.
+# Until then "auto" installs from git, so an unclaimed PyPI name is never installed.
+INDEX_PUBLISHED=0
+INSTALL_SOURCE="${BRIDGE_INSTALL_SOURCE:-auto}"
 
 API_KEY="${BRIDGE_API_KEY:-}"
 INIT_ORG=""
@@ -54,19 +68,59 @@ if ! command -v uv >/dev/null 2>&1 && ! command -v pipx >/dev/null 2>&1; then
   export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 fi
 
+case "$INSTALL_SOURCE" in
+  auto)
+    if [ "$INDEX_PUBLISHED" = "1" ]; then
+      SOURCES="index git"
+    else
+      SOURCES="git"
+    fi
+    ;;
+  index) SOURCES="index" ;;
+  git) SOURCES="git" ;;
+  *)
+    printf "%s\n" "Error: BRIDGE_INSTALL_SOURCE must be auto, index or git (got '$INSTALL_SOURCE')." >&2
+    exit 1
+    ;;
+esac
+
+# install_from <index|git>: install or upgrade the CLI with uv (preferred) or pipx.
+install_from() {
+  if [ "$1" = "index" ]; then
+    SPEC="$PACKAGE"
+  else
+    SPEC="$GIT_SPEC"
+  fi
+  if command -v uv >/dev/null 2>&1; then
+    printf "%s\n" "-> Installing/upgrading $PACKAGE via uv tool from $1 ($SPEC)..."
+    uv tool install --force --reinstall "$SPEC"
+  elif command -v pipx >/dev/null 2>&1; then
+    printf "%s\n" "-> Installing/upgrading $PACKAGE via pipx from $1 ($SPEC)..."
+    pipx install --force "$SPEC"
+  else
+    printf "%s\n" "Error: Could not locate 'uv' or 'pipx' after bootstrap." >&2
+    exit 1
+  fi
+}
+
+INSTALLED=""
+for SOURCE in $SOURCES; do
+  if install_from "$SOURCE"; then
+    INSTALLED="$SOURCE"
+    break
+  fi
+  printf "%s\n" "-> Install from $SOURCE failed." >&2
+done
+if [ -z "$INSTALLED" ]; then
+  printf "%s\n" "Error: could not install $PACKAGE (tried: $SOURCES)." >&2
+  exit 1
+fi
+
 if command -v uv >/dev/null 2>&1; then
-  printf "%s\n" "-> Installing/upgrading bridge-plugin via uv tool..."
-  uv tool install --force --reinstall "git+https://github.com/XRAY-INC/bridge-plugin.git"
   UV_BIN_DIR="$(uv tool dir --bin 2>/dev/null || true)"
   if [ -n "$UV_BIN_DIR" ]; then
     export PATH="$UV_BIN_DIR:$PATH"
   fi
-elif command -v pipx >/dev/null 2>&1; then
-  printf "%s\n" "-> Installing/upgrading bridge-plugin via pipx..."
-  pipx install --force "git+https://github.com/XRAY-INC/bridge-plugin.git"
-else
-  printf "%s\n" "Error: Could not locate 'uv' or 'pipx' after bootstrap." >&2
-  exit 1
 fi
 
 BRG_BIN="brg"
@@ -104,3 +158,4 @@ fi
 
 printf "%s\n" "=== Bridge Machine Setup Complete ==="
 printf "%s\n" "Verify anytime with: brg status-bar && brg auth whoami --verify"
+printf "%s\n" "Update anytime with: uv tool upgrade $PACKAGE (or re-run this installer)"
