@@ -1,0 +1,116 @@
+name: Release
+
+# Every push to main ships a version users' update checks can see.
+#
+# - If the merged commits already bumped the version (no tag vX.Y.Z yet), that
+#   version is released as-is.
+# - Otherwise the patch version is bumped with scripts/bump_version.py and
+#   committed as "chore(release): vX.Y.Z [skip ci]".
+# - Then tag vX.Y.Z is pushed and a GitHub Release with generated notes is created.
+#
+# Manual runs (workflow_dispatch) choose the bump level.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: "Version bump (none = release the current version if it has no tag yet)"
+        type: choice
+        options: [patch, minor, major, none]
+        default: patch
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    # Loop guard: never react to our own release commit (the [skip ci] marker
+    # also stops it, and GITHUB_TOKEN pushes do not start workflows, but a
+    # PAT/App token would).
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      !startsWith(github.event.head_commit.message, 'chore(release):')
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.plan.outputs.version }}
+      released: ${{ steps.plan.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+
+      - name: Configure git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Check version fields agree
+        run: python3 scripts/bump_version.py --check
+
+      - name: Decide release version
+        id: plan
+        env:
+          INPUT_BUMP: ${{ github.event.inputs.bump }}
+        run: |
+          current="$(python3 scripts/bump_version.py --current)"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            bump="${INPUT_BUMP}"
+          elif git rev-parse -q --verify "refs/tags/v${current}" >/dev/null; then
+            # Already released: the merged commits did not bump the version.
+            bump="patch"
+          else
+            bump="none"
+          fi
+
+          if [ "${bump}" = "none" ]; then
+            version="${current}"
+          else
+            version="$(python3 scripts/bump_version.py "${bump}")"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/v${version}" >/dev/null; then
+            echo "Tag v${version} already exists; nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "release=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "bump=${bump}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "Release plan: bump=${bump} version=${version}"
+
+      - name: Run tests
+        if: steps.plan.outputs.release == 'true'
+        run: uv run --extra dev pytest
+
+      - name: Commit version bump
+        if: steps.plan.outputs.release == 'true' && steps.plan.outputs.bump != 'none'
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          git commit -am "chore(release): v${VERSION} [skip ci]"
+          # main may have moved while tests ran; replay the bump on top of it.
+          git fetch origin main
+          git rebase origin/main
+          python3 scripts/bump_version.py --check
+          git push origin HEAD:main
+
+      - name: Tag and create GitHub Release
+        if: steps.plan.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          git tag -a "v${VERSION}" -m "v${VERSION}"
+          git push origin "v${VERSION}"
+          gh release create "v${VERSION}" --verify-tag --title "v${VERSION}" --generate-notes
