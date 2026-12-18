@@ -65,11 +65,23 @@ npx skills add XRAY-INC/bridge-plugin -g
 
 ### 2. Python CLI & MCP Server (`uv` / `pipx` / `pip`)
 
+From the package index (once `bridge-plugin` is published to PyPI):
+
+```bash
+uv tool install bridge-plugin
+# update
+uv tool upgrade bridge-plugin
+```
+
+From GitHub (always available; also the fallback `install.sh` uses):
+
 ```bash
 uv tool install --force git+https://github.com/XRAY-INC/bridge-plugin.git
 # or
 pipx install --force git+https://github.com/XRAY-INC/bridge-plugin.git
 ```
+
+`uv tool upgrade bridge-plugin` updates either kind of install to the latest release. `install.sh` takes `BRIDGE_INSTALL_SOURCE=auto|index|git` (default `auto`: the index when published, else git, falling back to git if the index install fails).
 
 ### 3. Claude Code & Codex Plugin Marketplaces
 
@@ -133,6 +145,7 @@ Every merge to `main` is released automatically by [`.github/workflows/release.y
 
 - If the merged commits already bumped the version, that version is tagged as-is. Otherwise the workflow bumps the patch version, commits `chore(release): vX.Y.Z [skip ci]` to `main`, and pushes tag `vX.Y.Z` with a GitHub Release (generated notes).
 - For a minor or major release, bump it in your PR (`python3 scripts/bump_version.py minor`) or run the **Release** workflow manually and pick the bump level.
+- Once the repo variable `PUBLISH_TO_PYPI` is `true`, the same workflow builds the tag with `uv build` and publishes it to [PyPI](https://pypi.org/project/bridge-plugin/) via Trusted Publishing (no stored secrets). To publish an existing tag, run the **Release** workflow with `publish_tag` (e.g. `v0.10.0`).
 - `pyproject.toml` is the single source of truth. `scripts/bump_version.py` (`major` / `minor` / `patch` / `X.Y.Z`, or `--check`) keeps `src/bridge_plugin/__init__.py`, both `plugin.json` files, both `marketplace.json` files and `uv.lock` in step; `tests/test_version_sync.py` fails if they drift.
 
 See [CHANGELOG.md](./CHANGELOG.md) and [GitHub Releases](https://github.com/XRAY-INC/bridge-plugin/releases).
