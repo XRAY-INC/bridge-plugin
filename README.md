@@ -127,6 +127,18 @@ bridge handoff "PKCE verifier merged; next up: token rotation endpoint"
 
 ---
 
+## Releases
+
+Every merge to `main` is released automatically by [`.github/workflows/release.yml`](./.github/workflows/release.yml), so `brg version` and the status-bar update check always see new code:
+
+- If the merged commits already bumped the version, that version is tagged as-is. Otherwise the workflow bumps the patch version, commits `chore(release): vX.Y.Z [skip ci]` to `main`, and pushes tag `vX.Y.Z` with a GitHub Release (generated notes).
+- For a minor or major release, bump it in your PR (`python3 scripts/bump_version.py minor`) or run the **Release** workflow manually and pick the bump level.
+- `pyproject.toml` is the single source of truth. `scripts/bump_version.py` (`major` / `minor` / `patch` / `X.Y.Z`, or `--check`) keeps `src/bridge_plugin/__init__.py`, both `plugin.json` files, both `marketplace.json` files and `uv.lock` in step; `tests/test_version_sync.py` fails if they drift.
+
+See [CHANGELOG.md](./CHANGELOG.md) and [GitHub Releases](https://github.com/XRAY-INC/bridge-plugin/releases).
+
+---
+
 ## License
 
 Bridge Customer SDK License — see [LICENSE](./LICENSE).
