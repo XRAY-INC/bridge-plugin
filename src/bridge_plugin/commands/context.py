@@ -393,6 +393,8 @@ def handle_context(
                 agent_id=runtime["agentId"],
                 transport=client._transport,
                 env=config.env,
+                client_name=client.client_name,
+                upgrade_handler=client.upgrade_handler,
             )
             agency_params: dict[str, Any] = {"days": days, "organizationId": agency_cfg.organization_id}
             if repo:

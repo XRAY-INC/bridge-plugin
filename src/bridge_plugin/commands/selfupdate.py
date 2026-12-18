@@ -840,3 +840,90 @@ def handle_self_update(
         return EXIT_OK if result["ok"] else EXIT_ERROR
     finally:
         release_lock(config)
+
+
+# ---------------------------------------------------------------------------
+# Minimum-version gate (write commands): update synchronously once, then re-exec
+# ---------------------------------------------------------------------------
+
+REEXEC_ENV = "BRIDGE_SELF_UPDATE_REEXEC"
+
+
+def gate_blocker(config: BridgeConfig, *, environ: Mapping[str, str] | None = None) -> str | None:
+    """Why the write gate must not update synchronously (opt-outs; pytest unless the test opts in)."""
+    proc_env = os.environ if environ is None else environ
+    under_pytest = any(e.get("PYTEST_CURRENT_TEST") for e in (os.environ, proc_env, config.env))
+    if under_pytest and not _env_true(
+        config.env, "BRIDGE_TEST_SELF_UPDATE"
+    ):
+        return "pytest"
+    blocker = auto_update_blocker(config, environ={})
+    return None if blocker == "pytest" else blocker
+
+
+def _reexec_argv(argv: Sequence[str]) -> list[str]:
+    launcher = Path(sys.argv[0]) if sys.argv and sys.argv[0] else None
+    if launcher and launcher.name in ("brg", "bridge") and launcher.is_file() and os.access(launcher, os.X_OK):
+        return [str(launcher), *argv]
+    return [sys.executable, "-m", "bridge_plugin.cli", *argv]
+
+
+def make_upgrade_handler(
+    config: BridgeConfig,
+    argv: Sequence[str],
+    *,
+    execve: Callable[..., Any] | None = None,
+    update: Callable[..., dict[str, Any]] | None = None,
+    stderr: Any = None,
+    environ: Mapping[str, str] | None = None,
+) -> Callable[[dict[str, Any]], dict[str, Any]]:
+    """Build the BridgeClient upgrade handler the CLI installs for user-facing commands.
+
+    On a refused write it runs ``brg self-update --yes`` once (synchronously, output on stderr)
+    and re-execs the same command line. It returns the CLIENT_UPGRADE_REQUIRED payload, with a
+    message saying why, when updating is opted out, fails, or already happened in this command.
+    """
+    err = stderr if stderr is not None else sys.stderr
+    do_exec = execve or os.execve
+    do_update = update or run_self_update
+    base_env = dict(os.environ if environ is None else environ)
+
+    def say(msg: str) -> None:
+        err.write(f"[bridge] {msg}\n")
+        err.flush()
+
+    def handler(data: dict[str, Any]) -> dict[str, Any]:
+        out = dict(data)
+        if _env_true(base_env, REEXEC_ENV) or _env_true(config.env, REEXEC_ENV):
+            out["message"] = (
+                f"Updated already, but bridge-plugin {__version__} is still below the server minimum"
+                f" {data.get('minPluginVersion') or ''}. Run `brg self-update --check` and update by hand."
+            ).replace("  ", " ")
+            return out
+        blocker = gate_blocker(config, environ=environ)
+        if blocker:
+            out["autoUpdate"] = f"off ({blocker})"
+            out["message"] = f"{data['message']} Automatic update is off ({blocker})."
+            return out
+        if not acquire_lock(config):
+            out["message"] = f"{data['message']} Another bridge self-update is running; retry when it finishes."
+            return out
+        say(f"bridge-plugin {__version__} is below the server minimum; updating before this write...")
+        try:
+            result = do_update(config, log=say)
+            record_result(config, result)
+        except Exception as exc:  # never let the gate crash the command
+            result = {"ok": False, "updated": False, "message": str(exc)}
+        finally:
+            release_lock(config)
+        if not result.get("ok") or not result.get("updated"):
+            reason = result.get("message") or (result.get("plan") or {}).get("message") or "update failed"
+            out["selfUpdate"] = {k: result.get(k) for k in ("ok", "updated", "error", "message")}
+            out["message"] = f"{data['message']} Automatic update did not complete: {reason}"
+            return out
+        say(f"Updated to v{result.get('updatedTo') or '?'}; re-running the command.")
+        new_argv = _reexec_argv(argv)
+        do_exec(new_argv[0], new_argv, {**base_env, REEXEC_ENV: "1"})
+        return out  # only reached when execve is mocked
+
+    return handler

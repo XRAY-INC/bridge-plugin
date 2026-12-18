@@ -67,7 +67,7 @@ from .commands.seam import (
     handle_seam_log,
     handle_seam_retract,
 )
-from .commands.selfupdate import handle_self_update
+from .commands.selfupdate import handle_self_update, make_upgrade_handler
 from .commands.statusbar import handle_status_bar
 from .commands.version import handle_version
 from .commands.tasks import (
@@ -864,6 +864,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Hooks, the status bar, the MCP server and the update commands never block on a synchronous
+# update; a refused write there just fails with CLIENT_UPGRADE_REQUIRED (exit 3).
+NO_SYNC_UPDATE_COMMANDS = frozenset(
+    {None, "guard", "hook", "status-bar", "statusbar", "banner", "self-update", "version", "mcp", "setup"}
+)
+
+
 def run_cli(
     argv: Sequence[str] | None = None,
     *,
@@ -1002,6 +1009,10 @@ def run_cli(
     client = BridgeClient(config, agent_id=runtime["agentId"], transport=transport, env=env)
 
     cmd = getattr(args, "command", None)
+    if cmd not in NO_SYNC_UPDATE_COMMANDS:
+        # A write refused for an old version (below the cached minPluginVersion, or HTTP 426)
+        # runs `brg self-update --yes` once and re-execs this same command line.
+        client.upgrade_handler = make_upgrade_handler(config, args_list, environ=env)
 
     if cmd == "auth":
         sub = getattr(args, "auth_action", None) or "whoami"

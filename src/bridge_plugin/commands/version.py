@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import __version__
-from ..client import BridgeClient
+from ..client import BridgeClient, client_version_headers
 from ..config import BridgeConfig
 from ..runtime import EXIT_ERROR, EXIT_OK, emit_output
 
@@ -136,12 +136,19 @@ def get_cached_update_status(
     }
 
 
-def _anonymous_http_get_json(url: str, *, timeout: float, transport: Any = None) -> dict[str, Any] | None:
+def _anonymous_http_get_json(
+    url: str,
+    *,
+    timeout: float,
+    transport: Any = None,
+    extra_headers: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
     req = urllib.request.Request(
         url,
         headers={
             "Accept": "application/json",
             "User-Agent": f"bridge-plugin/{__version__}",
+            **(extra_headers or {}),
         },
         method="GET",
     )
@@ -195,7 +202,12 @@ def refresh_version_cache(
     server_min: str | None = None
     api_base = str(config.api_url or "").strip().rstrip("/")
     if api_base:
-        srv_raw = _anonymous_http_get_json(f"{api_base}/api/v1/version", timeout=timeout, transport=transport)
+        srv_raw = _anonymous_http_get_json(
+            f"{api_base}/api/v1/version",
+            timeout=timeout,
+            transport=transport,
+            extra_headers=client_version_headers(),
+        )
         if isinstance(srv_raw, dict):
             srv_data = srv_raw.get("data") if isinstance(srv_raw.get("data"), dict) else srv_raw
             if isinstance(srv_data, dict):

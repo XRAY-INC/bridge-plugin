@@ -9,13 +9,14 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from . import __version__
 from .config import BridgeConfig, compute_api_key_fingerprint, save_auth_health
 from .runtime import (
     EXIT_AUTH_MISSING,
     EXIT_CONCURRENCY_BLOCK,
+    EXIT_CONFIG_MISSING,
     EXIT_ERROR,
     EXIT_OFFLINE_SPOOLED,
     EXIT_OK,
@@ -28,6 +29,55 @@ from .runtime import (
 # BLOCKED_ON_DECISION is the task status a decision block reports. Matched exactly, so a 500
 # such as LEASE_OPERATION_FAILED or SSRF_BLOCKED is an ordinary error (exit 1).
 BLOCK_ERROR_CODES = frozenset({"LEASE_CONFLICT", "BLOCKED_ON_DECISION"})
+
+
+# Every request names the client and its version so the server can refuse versions below its
+# minimum with HTTP 426 (XRAY-BRIDGE: CLIENT_UPGRADE_REQUIRED).
+CLIENT_VERSION_HEADER = "X-Bridge-Client-Version"
+CLIENT_NAME_HEADER = "X-Bridge-Client"
+CLI_CLIENT_NAME = "bridge-cli"
+MCP_CLIENT_NAME = "bridge-mcp"
+
+# Error code and exit code for "this plugin is older than the server's minimum and could not
+# update itself". Exit 3 is the CLI's "fix your setup before retrying" code (auth/config missing).
+UPGRADE_REQUIRED_ERROR = "CLIENT_UPGRADE_REQUIRED"
+EXIT_UPGRADE_REQUIRED = EXIT_CONFIG_MISSING
+WRITE_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+
+# Called with the CLIENT_UPGRADE_REQUIRED payload when a write is refused for an old version.
+# It may update and re-exec (never returning), or return the payload (possibly with a new message).
+UpgradeHandler = Callable[[dict[str, Any]], dict[str, Any]]
+
+_warned_below_min = False
+
+
+def client_version_headers(client_name: str = CLI_CLIENT_NAME) -> dict[str, str]:
+    return {CLIENT_VERSION_HEADER: __version__, CLIENT_NAME_HEADER: client_name}
+
+
+def _upgrade_details_from_body(parsed: Mapping[str, Any]) -> dict[str, Any]:
+    """Pull minPluginVersion & co. from a 426 body: ``error.details`` first, then the top level."""
+    details: dict[str, Any] = {}
+    err = parsed.get("error")
+    sources: list[Mapping[str, Any]] = []
+    if isinstance(err, Mapping):
+        if isinstance(err.get("details"), Mapping):
+            sources.append(err["details"])
+        sources.append(err)
+    if isinstance(parsed.get("details"), Mapping):
+        sources.append(parsed["details"])
+    sources.append(parsed)
+    for key in ("minPluginVersion", "installedVersion", "latestPluginVersion", "updateCommand"):
+        for src in sources:
+            val = src.get(key)
+            if isinstance(val, str) and val.strip():
+                details[key] = val.strip()
+                break
+    if isinstance(err, Mapping) and isinstance(err.get("message"), str):
+        details["serverMessage"] = err["message"]
+    elif isinstance(parsed.get("message"), str):
+        details["serverMessage"] = parsed["message"]
+    return details
 
 
 def is_block_error_code(code: str | None) -> bool:
@@ -58,8 +108,13 @@ class BridgeClient:
         timeout: float = 10.0,
         transport: Any = None,
         env: Mapping[str, str] | None = None,
+        client_name: str = CLI_CLIENT_NAME,
+        upgrade_handler: UpgradeHandler | None = None,
     ) -> None:
         self.config = config
+        self.client_name = client_name
+        # Set by the CLI for user-facing commands: update synchronously and re-exec.
+        self.upgrade_handler = upgrade_handler
         self.agent_id = agent_id
         self.timeout = timeout
         # Optional callable(req: urllib.request.Request, timeout: float) -> (status, body_bytes) for testing
@@ -77,6 +132,7 @@ class BridgeClient:
             "Content-Type": "application/json",
             "Accept": "application/json",
             "User-Agent": f"bridge-plugin/{__version__} ({self.agent_id})",
+            **client_version_headers(self.client_name),
         }
         if self.config.api_key and not anonymous:
             key = self.config.api_key.strip()
@@ -183,6 +239,13 @@ class BridgeClient:
                 error="OFFLINE",
             )
 
+        is_write = method.upper() in WRITE_METHODS
+        below_min = self._cached_below_min()
+        if below_min and is_write:
+            return self._upgrade_required(below_min, reason="below-min", is_write=True)
+        if below_min:
+            self._warn_below_min(below_min)
+
         req = urllib.request.Request(
             url=url,
             data=body_bytes,
@@ -198,6 +261,10 @@ class BridgeClient:
                     status_code = resp.getcode() or 200
                     raw_bytes = resp.read()
             parsed = self._parse_json_bytes(raw_bytes)
+            if status_code == 426:
+                return self._upgrade_required(
+                    _upgrade_details_from_body(parsed), reason="server-426", is_write=is_write
+                )
             exit_code = self._map_status_to_exit_code(status_code, parsed)
             ok = 200 <= status_code < 300 and bool(parsed.get("ok", True))
             if not ok and exit_code == EXIT_OK:
@@ -227,6 +294,10 @@ class BridgeClient:
             except Exception:
                 raw_bytes = b""
             parsed = self._parse_json_bytes(raw_bytes)
+            if status_code == 426:
+                return self._upgrade_required(
+                    _upgrade_details_from_body(parsed), reason="server-426", is_write=is_write
+                )
             # Decide the exit code from the body as Bridge sent it, before the HTTP_<n> default
             # below fills in a missing error code (a bare 409 is still a block).
             exit_code = self._map_status_to_exit_code(status_code, parsed)
@@ -263,6 +334,79 @@ class BridgeClient:
                 },
                 error="NETWORK_ERROR",
             )
+
+    def _cached_below_min(self) -> dict[str, Any] | None:
+        """The cached minimum version when this plugin is below it (from the 6h version check)."""
+        try:
+            from .commands.version import get_cached_update_status
+
+            status = get_cached_update_status(self.config)
+        except Exception:
+            return None
+        if not status.get("updateRequired"):
+            return None
+        return {
+            "minPluginVersion": status.get("minVersion"),
+            "installedVersion": __version__,
+            "latestPluginVersion": status.get("latestVersion"),
+        }
+
+    def _warn_below_min(self, details: Mapping[str, Any]) -> None:
+        global _warned_below_min
+        if _warned_below_min:
+            return
+        _warned_below_min = True
+        emit_stderr(
+            f"Warning: bridge-plugin {__version__} is below the server minimum "
+            f"{details.get('minPluginVersion')}; write commands will update first. Run: brg self-update --yes"
+        )
+
+    def _upgrade_required(self, details: Mapping[str, Any], *, reason: str, is_write: bool) -> BridgeResponse:
+        """CLIENT_UPGRADE_REQUIRED (exit 3). Writes go through the upgrade handler first."""
+        minimum = details.get("minPluginVersion")
+        data: dict[str, Any] = {
+            "ok": False,
+            "error": UPGRADE_REQUIRED_ERROR,
+            "reason": reason,
+            "installedVersion": __version__,
+            "minPluginVersion": minimum,
+            "latestPluginVersion": details.get("latestPluginVersion"),
+            "updateCommand": "brg self-update --yes",
+            "message": (
+                f"bridge-plugin {__version__} is older than the Bridge server's minimum"
+                f"{f' ({minimum})' if minimum else ''}. Run `brg self-update --yes`, then retry."
+            ),
+        }
+        if details.get("serverMessage"):
+            data["serverMessage"] = details["serverMessage"]
+        if is_write:
+            if self.upgrade_handler is not None:
+                data = dict(self.upgrade_handler(data) or data)
+            else:
+                data = self._start_background_update(data)
+        return BridgeResponse(
+            ok=False,
+            status_code=426,
+            exit_code=EXIT_UPGRADE_REQUIRED,
+            data=data,
+            error=UPGRADE_REQUIRED_ERROR,
+        )
+
+    def _start_background_update(self, data: dict[str, Any]) -> dict[str, Any]:
+        """No synchronous handler (MCP server, hooks): kick off the detached auto-update instead."""
+        try:
+            from .commands.selfupdate import maybe_spawn_auto_update
+
+            outcome = maybe_spawn_auto_update(self.config, status={"updateAvailable": True})
+        except Exception:
+            return data
+        if outcome.get("spawned"):
+            data = {
+                **data,
+                "backgroundUpdate": True,
+                "message": data["message"] + " An update has started in the background; restart the session when it finishes.",
+            }
+        return data
 
     def _health_env(self) -> Mapping[str, str]:
         if self.config.credentials_path:

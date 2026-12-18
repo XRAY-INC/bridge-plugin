@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from . import __version__
-from .client import BridgeClient
+from .client import MCP_CLIENT_NAME, BridgeClient
 from .commands.concurrency import (
     handle_claim,
     handle_claims_list,
@@ -626,7 +626,7 @@ def call_mcp_tool_handler(
         )
     if args_dict.get("internal") or args_dict.get("agency"):
         config = config.for_agency()
-        client = BridgeClient(config, agent_id=client.agent_id, transport=client._transport, env=config.env)
+        client = BridgeClient(config, agent_id=client.agent_id, transport=client._transport, env=config.env, client_name=MCP_CLIENT_NAME)
     buf = _StringBuffer()
 
     allowed_actions = _TOOL_ACTIONS.get(name)
@@ -728,7 +728,7 @@ def call_mcp_tool_handler(
                 user_name=resolved_u["name"] or config.user_name,
                 user_alias=resolved_u["alias"] or config.user_alias,
             )
-            client = BridgeClient(config, agent_id=client.agent_id, timeout=client.timeout, transport=client._transport, env=client._env)
+            client = BridgeClient(config, agent_id=client.agent_id, timeout=client.timeout, transport=client._transport, env=client._env, client_name=MCP_CLIENT_NAME)
         action = str(args_dict.get("action") or "log").lower()
         if action == "list":
             raw_hist = args_dict.get("historical")
@@ -1163,7 +1163,7 @@ class McpSession:
         agent_id = self.agent_id or detect_runtime_context(
             cwd=cfg.workspace_root, env=cfg.env, api_key=cfg.api_key
         )["agentId"]
-        return cfg, BridgeClient(cfg, agent_id=agent_id, transport=self.transport, env=self.env)
+        return cfg, BridgeClient(cfg, agent_id=agent_id, transport=self.transport, env=self.env, client_name=MCP_CLIENT_NAME)
 
 
 class McpArgumentError(Exception):

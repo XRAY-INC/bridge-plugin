@@ -71,6 +71,7 @@ Anything else, such as `brg user help`, exits `1` with `UNKNOWN_TEAMMATE` and sa
 | `1` | `EXIT_ERROR` | Validation, API or usage error | Inspect `.error` and `.message` in JSON output. A bad flag or missing argument prints `{"ok":false,"error":"USAGE_ERROR",...}` on `stdout`. Any other `409` (e.g. `TICKET_KEY_ALREADY_EXISTS`) is exit 1 too. |
 | `2` | `EXIT_CONCURRENCY_BLOCK` | **Governance / Lease Block** | **STOP.** Overlapping `FleetLease` (`LEASE_CONFLICT`) or task `BLOCKED_ON_DECISION`. Nothing else exits 2. |
 | `3` | `EXIT_AUTH_MISSING` | Missing/invalid auth or `.bridge.json` | Run `brg auth whoami` or `brg init`. |
+| `3` | `EXIT_UPGRADE_REQUIRED` | `CLIENT_UPGRADE_REQUIRED`: the plugin is below the server's `minPluginVersion` (cached check or HTTP 426) and could not update itself | Write commands already ran `brg self-update --yes` once and re-ran; if you still see this, auto-update is off or failed. Run `brg self-update --check`, then update by hand. Read-only commands keep working with a warning. |
 | `4` | `EXIT_OFFLINE_SPOOLED` | Queued to `.bridge/spool.jsonl` | Safe to continue; replay later with `brg seam flush`. |
 
 ---
