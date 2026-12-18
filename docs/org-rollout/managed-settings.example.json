@@ -1,0 +1,11 @@
+{
+  "extraKnownMarketplaces": {
+    "bridge-plugin": {
+      "source": { "source": "github", "repo": "XRAY-INC/bridge-plugin" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "bridge@bridge-plugin": true
+  }
+}

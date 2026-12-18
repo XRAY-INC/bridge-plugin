@@ -78,7 +78,74 @@ pipx install --force git+https://github.com/XRAY-INC/bridge-plugin.git
 /plugin install bridge@bridge-plugin
 ```
 
+`install.sh` (step 0) runs these for you when the `claude` CLI is on `PATH`. See [Install & stay updated](#install--stay-updated-claude-code-plugin) for updates, switching from a local checkout, and org-wide rollout.
+
 **Claude Code: use only one install path for hooks and skills.** The plugin registers the guard hooks (`brg guard`, `brg guard --post`), the skills and the MCP server itself. When it is enabled, `bridge setup` (and `install.sh`) no longer writes a second copy into `~/.claude`, and removes the copies an earlier setup run wrote; it still adds the status-bar hook. If you enable the plugin after running setup, run `bridge setup claude --global` once to clear the old copies. Without the plugin, setup writes the hooks and skills into `~/.claude` as before. The plugin still needs the `brg` CLI from step 2: its hooks run `~/.local/bin/brg guard` (the uv/pipx install location), or `brg` on `PATH` if that file doesn't exist. Check that the plugin and the CLI match the server with `brg version`.
+
+### Install & stay updated (Claude Code plugin)
+
+Install the plugin from the GitHub marketplace, not from a local clone. A marketplace added from a local directory reads your checkout in place and changes only when you `git pull`; a GitHub marketplace is a copy Claude Code can refresh for you.
+
+**Individual install.** In your shell:
+
+```bash
+claude plugin marketplace add XRAY-INC/bridge-plugin
+claude plugin install bridge@bridge-plugin
+```
+
+or inside a Claude Code session: `/plugin marketplace add XRAY-INC/bridge-plugin`, then `/plugin install bridge@bridge-plugin`. The marketplace is named `bridge-plugin` and the plugin `bridge`. `install.sh` does the same and is safe to re-run (set `BRIDGE_SKIP_CLAUDE_PLUGIN=1` to skip it). If your machine has no GitHub SSH key, set `CLAUDE_CODE_PLUGIN_PREFER_HTTPS=1` so installs and updates from `/plugin` clone over HTTPS.
+
+**How updates arrive.**
+
+- Background auto-update is **off by default** for third-party marketplaces like this one, and there is no `claude plugin` flag to turn it on. Turn it on once: run `/plugin`, open **Marketplaces**, select `bridge-plugin`, and enable auto-update. (An admin can turn it on for everyone; see Org rollout below.)
+- With auto-update on, Claude Code refreshes the marketplace in the background during an interactive session (within about ten minutes of your first message) and updates the plugin on disk. Run `/reload-plugins` to load the new version in the running session, or it loads at the next start.
+- Without auto-update, update by hand: `claude plugin update bridge@bridge-plugin` in your shell, or `/plugin marketplace update bridge-plugin` in a session.
+- A new copy arrives only when the plugin's `version` changes. `.claude-plugin/plugin.json` pins `"version"`, so **maintainers must bump the version on every release** (in `plugin.json` and both marketplace manifests, which `tests/test_audit_pr12_plugin_loads.py` keeps in step); commits pushed without a bump don't reach users.
+- `DISABLE_AUTOUPDATER=1`, `DISABLE_UPDATES=1` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` turn background plugin updates off unless `FORCE_AUTOUPDATE_PLUGINS=1` is also set.
+- This only updates the Claude Code plugin. Re-run `install.sh` (or `uv tool install --force git+https://github.com/XRAY-INC/bridge-plugin.git`) to update the `brg` CLI the plugin's hooks call.
+
+**Switch an existing local-directory install to GitHub.** Check how the marketplace is registered:
+
+```bash
+claude plugin marketplace list --json   # look for "name": "bridge-plugin", "source": "directory"
+```
+
+If the source is `directory` (or `file`), remove it and add it back from GitHub. Removing a marketplace uninstalls its plugins, so reinstall straight after. Your local clone is not touched.
+
+```bash
+claude plugin marketplace remove bridge-plugin
+claude plugin marketplace add XRAY-INC/bridge-plugin
+claude plugin install bridge@bridge-plugin
+```
+
+`install.sh` performs this migration automatically, printing what it does first. Then turn on auto-update as above and run `/reload-plugins` (or restart Claude Code).
+
+#### Org rollout
+
+An admin can register the marketplace, preinstall the plugin and turn on auto-update for everyone through Claude Code **managed settings**. Ready-to-paste policy ([`docs/org-rollout/managed-settings.example.json`](docs/org-rollout/managed-settings.example.json)):
+
+```json
+{
+  "extraKnownMarketplaces": {
+    "bridge-plugin": {
+      "source": { "source": "github", "repo": "XRAY-INC/bridge-plugin" },
+      "autoUpdate": true
+    }
+  },
+  "enabledPlugins": {
+    "bridge@bridge-plugin": true
+  }
+}
+```
+
+- `extraKnownMarketplaces` registers the marketplace on each machine, keyed by the marketplace's `name` (`bridge-plugin`). `enabledPlugins` installs and force-enables `bridge@bridge-plugin` at the start of the next session; users can't turn a managed `true` off. `"autoUpdate": true` keeps it refreshing in the background, and because it is set in managed settings, users can't toggle it off in `/plugin`.
+- Deliver it one of three ways. Claude Code uses the **first** of these that delivers any policy key, so add these keys to whichever one the org already uses (or set `managedSourcesBehavior: "merge"`):
+  1. **Server-managed settings**: claude.ai → Organization settings → Claude Code → Managed settings (Teams/Enterprise, Owner role).
+  2. **MDM**: macOS configuration profile in the `com.anthropic.claudecode` domain; Windows `Settings` registry value (`REG_SZ`, the whole JSON) under `HKLM\SOFTWARE\Policies\ClaudeCode`.
+  3. **File**: `managed-settings.json` (or a file in the `managed-settings.d/` drop-in directory beside it) at `/Library/Application Support/ClaudeCode/` on macOS, `/etc/claude-code/` on Linux and WSL, `C:\Program Files\ClaudeCode\` on Windows.
+- Merge these keys into any existing policy rather than replacing it. A managed file that isn't valid JSON stops Claude Code from starting.
+- Optional lockdown: `strictKnownMarketplaces` (alias `allowedMarketplaces`) is an allowlist of marketplace sources, e.g. `[{ "source": "github", "repo": "XRAY-INC/*" }, { "source": "github", "repo": "anthropics/claude-plugins-official" }, { "source": "skills-dir" }]`. It blocks every other marketplace, including plugins people already installed from them, and `[]` blocks everything. `blockedMarketplaces` is the matching blocklist. Leave these out unless the org decides to restrict marketplaces.
+- Verify on a machine: `/status` lists `Enterprise managed settings` under setting sources, and `/plugin` shows `bridge-plugin` and `bridge`.
 
 ### 4. One-Command Agent & Git Hook Setup
 
