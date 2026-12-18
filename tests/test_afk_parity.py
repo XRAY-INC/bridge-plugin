@@ -14,12 +14,23 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from bridge_plugin import __version__
 from bridge_plugin.cli import run_cli
 from bridge_plugin.runtime import (
     EXIT_CONCURRENCY_BLOCK,
     EXIT_CONFIG_MISSING,
     EXIT_OK,
 )
+
+
+def _bumped(version: str, level: str) -> str:
+    major, minor, patch = (int(p) for p in version.split("."))
+    return f"{major + 1}.0.0" if level == "major" else f"{major}.{minor}.{patch + 1}"
+
+
+# Relative to the installed version so release bumps never break these tests.
+NEWER_VERSION = _bumped(__version__, "patch")
+REQUIRED_VERSION = _bumped(__version__, "major")
 
 
 class NonTTYBuffer(io.StringIO):
@@ -773,10 +784,10 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
     cache_path = get_version_cache_path(cfg)
     cache_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # 1. Newer version cached -> renders ⬆️ update:v0.9.9 in --text, --statusline, --hook, and --json
+    # 1. Newer version cached -> renders ⬆️ update:v<newer> in --text, --statusline, --hook, and --json
     now_ts = time.time()
     cache_path.write_text(
-        json.dumps({"checkedAt": now_ts, "lastAttemptAt": now_ts, "latestVersion": "0.9.9", "source": "github"}),
+        json.dumps({"checkedAt": now_ts, "lastAttemptAt": now_ts, "latestVersion": NEWER_VERSION, "source": "github"}),
         encoding="utf-8",
     )
 
@@ -785,13 +796,13 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
     sb_json = json.loads(out_json.getvalue())
     assert sb_json["updateAvailable"] is True
     assert sb_json["updateRequired"] is False
-    assert sb_json["latestPluginVersion"] == "0.9.9"
+    assert sb_json["latestPluginVersion"] == NEWER_VERSION
     assert sb_json["updateCommand"] == UPDATE_COMMAND_HINT
-    assert "⬆️ update:v0.9.9" in sb_json["statusBar"]
+    assert f"⬆️ update:v{NEWER_VERSION}" in sb_json["statusBar"]
 
     out_text = NonTTYBuffer()
     assert run_cli(["status-bar", "--text"], cwd=work_dir, env=env, stdout_stream=out_text) == EXIT_OK
-    assert "⬆️ update:v0.9.9" in out_text.getvalue()
+    assert f"⬆️ update:v{NEWER_VERSION}" in out_text.getvalue()
 
     out_sl = NonTTYBuffer()
     assert (
@@ -804,7 +815,7 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
         )
         == EXIT_OK
     )
-    assert "⬆️ update:v0.9.9" in out_sl.getvalue()
+    assert f"⬆️ update:v{NEWER_VERSION}" in out_sl.getvalue()
 
     out_hook = NonTTYBuffer()
     assert (
@@ -817,7 +828,7 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
         )
         == EXIT_OK
     )
-    assert "⬆️ update:v0.9.9" in json.loads(out_hook.getvalue())["injectSteps"][0]["ephemeralMessage"]
+    assert f"⬆️ update:v{NEWER_VERSION}" in json.loads(out_hook.getvalue())["injectSteps"][0]["ephemeralMessage"]
 
     # 2. --hide update suppresses the segment while preserving JSON telemetry
     out_hidden = NonTTYBuffer()
@@ -833,8 +844,8 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
             {
                 "checkedAt": now_ts,
                 "lastAttemptAt": now_ts,
-                "latestVersion": "1.0.0",
-                "minVersion": "1.0.0",
+                "latestVersion": REQUIRED_VERSION,
+                "minVersion": REQUIRED_VERSION,
                 "source": "github+server",
             }
         ),
@@ -844,10 +855,10 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
     assert run_cli(["status-bar", "--json"], cwd=work_dir, env=env, stdout_stream=out_req) == EXIT_OK
     req_res = json.loads(out_req.getvalue())
     assert req_res["updateRequired"] is True
-    assert "⬆️ update:v1.0.0 (required)" in req_res["statusBar"]
+    assert f"⬆️ update:v{REQUIRED_VERSION} (required)" in req_res["statusBar"]
 
     # 4. Same or older cached version -> omits update segment completely
-    for ver in ("0.9.1", "0.8.0"):
+    for ver in (__version__, "0.8.0"):
         cache_path.write_text(
             json.dumps({"checkedAt": now_ts, "lastAttemptAt": now_ts, "latestVersion": ver, "source": "github"}),
             encoding="utf-8",
@@ -865,11 +876,11 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
     def ok_transport(req: Any, _timeout: float) -> tuple[int, bytes]:
         seen_headers.append({k.lower() for k in req.headers})
         if "plugin.json" in req.full_url:
-            return 200, json.dumps({"version": "0.9.9"}).encode("utf-8")
+            return 200, json.dumps({"version": NEWER_VERSION}).encode("utf-8")
         return 200, json.dumps({"data": {"version": "1.0.0", "contractVersion": "v1"}}).encode("utf-8")
 
     refreshed = refresh_version_cache(cfg, transport=ok_transport)
-    assert refreshed["latestVersion"] == "0.9.9"
+    assert refreshed["latestVersion"] == NEWER_VERSION
     assert refreshed["updateAvailable"] is True
     assert refreshed["stale"] is False
     assert seen_headers
@@ -880,7 +891,7 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
         raise OSError("offline")
 
     after_fail = refresh_version_cache(cfg, transport=fail_transport)
-    assert after_fail["latestVersion"] == "0.9.9"
+    assert after_fail["latestVersion"] == NEWER_VERSION
     assert after_fail["stale"] is False
 
     # 6. `brg version --refresh-cache` exits 0 cleanly
@@ -890,7 +901,7 @@ def test_status_bar_update_availability_indicator_and_cache(tmp_path: Path) -> N
         == EXIT_OK
     )
     assert out_rc.getvalue() == ""
-    assert get_cached_update_status(cfg)["latestVersion"] == "0.9.9"
+    assert get_cached_update_status(cfg)["latestVersion"] == NEWER_VERSION
 
 
 def test_local_unbound_repo_never_leaks_to_bridge_cli_or_mcp(tmp_path: Path) -> None:

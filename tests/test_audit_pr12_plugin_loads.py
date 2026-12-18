@@ -1,4 +1,4 @@
-"""Audit PR 12: the Claude plugin loads with its hooks, one install path, honest docs, version 0.9.1.
+"""Audit PR 12: the Claude plugin loads with its hooks, one install path, honest docs, one version everywhere.
 
 Findings: LEAD-1, CLI-11, CLI-23, CLI-24, CLI-27, CLI-37, CLI-39, API-19 (7 Dec Bridge gap audit).
 """
@@ -22,7 +22,8 @@ from bridge_plugin.mcp_server import MCP_TOOLS as TOOLS
 from bridge_plugin.runtime import EXIT_OK
 
 REPO = Path(__file__).resolve().parents[1]
-EXPECTED_VERSION = "0.9.1"
+# pyproject.toml is the single source of truth (see scripts/bump_version.py).
+EXPECTED_VERSION = tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 
 
 class NonTTYBuffer(io.StringIO):
@@ -224,7 +225,7 @@ def test_readme_does_not_tell_users_to_install_both() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_every_version_string_is_0_9_1() -> None:
+def test_every_version_string_matches_pyproject() -> None:
     versions = {
         "__init__": __version__,
         "pyproject": tomllib.loads((REPO / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"],
@@ -266,6 +267,8 @@ def test_version_command_reports_plugin_and_server(tmp_path: Path) -> None:
 
 
 def test_version_command_warns_below_server_minimum(tmp_path: Path) -> None:
+    major = int(EXPECTED_VERSION.split(".")[0])
+    above_installed = f"{major + 1}.0.0"
     out = NonTTYBuffer()
     run_cli(
         ["version"],
@@ -273,12 +276,12 @@ def test_version_command_warns_below_server_minimum(tmp_path: Path) -> None:
         env={"BRIDGE_CREDENTIALS_PATH": str(tmp_path / "c.json")},
         stdout_stream=out,
         transport=_version_transport(
-            {"ok": True, "data": {"version": "2.0.0", "contractVersion": "v1", "minPluginVersion": "0.10.0"}}
+            {"ok": True, "data": {"version": "2.0.0", "contractVersion": "v1", "minPluginVersion": above_installed}}
         ),
     )
     data = json.loads(out.getvalue())
     assert data["compatible"] is False
-    assert any("0.10.0" in w for w in data["warnings"])
+    assert any(above_installed in w for w in data["warnings"])
 
 
 # ---------------------------------------------------------------------------
