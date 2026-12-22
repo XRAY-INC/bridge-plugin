@@ -17,9 +17,31 @@ Generate an API key (`xrkey_v1.<payload>.<signature>`) in **Settings → API Key
 ```bash
 export BRIDGE_API_KEY="xrkey_v1.<payload>.<signature>"
 bridge auth login --api-key "$BRIDGE_API_KEY"
+bridge init
+bridge seam win "Smoke test seam" --json
 ```
 
 Verify active auth and workspace binding with `bridge auth whoami --verify` and `bridge status --json`.
+
+### MCP Client Configuration
+
+- **Local stdio:**
+  ```bash
+  claude mcp add bridge -- bridge-mcp
+  ```
+- **Remote Streamable HTTP (`https://bridge.xray.tech/mcp`):**
+  ```json
+  {
+    "mcpServers": {
+      "bridge": {
+        "url": "https://bridge.xray.tech/mcp",
+        "headers": {
+          "Authorization": "Bearer ${BRIDGE_API_KEY}"
+        }
+      }
+    }
+  }
+  ```
 
 ## Semantic Exit Codes (`0-4`)
 

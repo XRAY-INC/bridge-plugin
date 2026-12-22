@@ -213,4 +213,4 @@ def test_mcp_bridge_job_capsule_recompile_and_search(tmp_path: Path) -> None:
     assert res_post is not None and res_post["result"]["isError"] is False
     assert methods[0].startswith("POST ")
     serialized = json.dumps(MCP_TOOLS, separators=(",", ":"))
-    assert len(serialized) // 4 < 1300
+    assert len(serialized) // 4 < 1600

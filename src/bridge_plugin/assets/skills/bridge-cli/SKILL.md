@@ -15,7 +15,7 @@ Use this skill when driving **Bridge (`https://bridge.xray.tech`)** from a termi
 
 1. **CLI Flags:** `--url`, `--org`, `--repo`, `--api-key`, `--json`
 2. **Environment Variables:**
-   - `BRIDGE_API_KEY` (token format: `xrkey_v1.<payload>.<sig>`)
+   - `BRIDGE_API_KEY` (token format: `xrkey_v1.<payload>.<signature>`)
    - `BRIDGE_API_URL` (defaults to `https://bridge.xray.tech`; `BRIDGE_URL` is accepted as an alias, and `BRIDGE_API_URL` wins when both are set). Write results include the `apiUrl` they were sent to.
    - `BRIDGE_ORG_ID`
    - `BRIDGE_REPO` (`owner/name`)

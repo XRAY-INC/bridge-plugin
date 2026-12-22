@@ -33,19 +33,19 @@ Zero-dependency, agent-native CLI, Model Context Protocol (MCP) server, and Cros
    - Manage from the CLI with `brg instructions show`, `brg instructions pull`, `brg instructions set`, and `brg instructions clear`.
 3. **Cross-Agent Skills Standard (`agentskills.io` / `npx skills add XRAY-INC/bridge-plugin -g`):**
    - `skills/bridge-context/SKILL.md` — Context gate, spoken-claim vs verified-proof rule, custom instructions enforcement, and `🟢/🟡/🔴` Alignment Check.
-   - `skills/bridge-cli/SKILL.md` — Complete shell guide (`bridge` / `brg`, `BRIDGE_API_KEY`, `.bridge.json`, semantic exit codes `0-4`).
+   - `skills/bridge-cli/SKILL.md` — Complete shell guide (`bridge` / `brg`, `BRIDGE_API_KEY`, `.bridge/bridge.json`, semantic exit codes `0-4`).
    - `skills/bridge-api/SKILL.md` — Direct REST API guide (`https://bridge.xray.tech/api/v1/*` with `xrkey_v1` tokens).
    - `skills/bridge-updates/SKILL.md` — High-signal write-back protocol (`bridge seam win|decision|friction`, `bridge decide propose`, `bridge handoff`).
    - `skills/bridge-afk/SKILL.md` — Unattended Away-From-Keyboard (`/afk`) run protocol with savepoints, frozen files, worktree isolation, scope claims, and `AFK_RECEIPT.md`.
    - Dual marketplace manifests (`.claude-plugin/marketplace.json`, `.claude-plugin/plugin.json`, `.agents/plugins/marketplace.json`) and `hooks/hooks.json` (`SessionStart` context-gate reminder, `PreToolUse` `brg guard`, and `PostToolUse` `brg guard --post`). Hooks are declared only in `plugin.json`: Claude Code refuses a file path for `hooks` in a marketplace entry and then fails to load the whole plugin.
 4. **Local Safety, Savepoints, Frozen Files & Shared-Login Identity:**
-   - **Shared-Login Teammate Identity (`brg user <alias|email> [--session|--roster|--clear]`):** Resolves organization roster aliases (synced via `brg context` into `.bridge/roster.json` or configured via `teamRoster` / `emailDomain` in `.bridge.json`) on shared accounts or machines (`~/.config/bridge/credentials.json` or session-scoped `.bridge/session_user.json`, kept in `.git/bridge/` when `.bridge/` is not git-ignored) and attaches `userEmail`, `actorEmail`, and `userName` to every seam, claim, handoff, scratchpad entry, and decision card.
+   - **Shared-Login Teammate Identity (`brg user <alias|email> [--session|--roster|--clear]`):** Resolves organization roster aliases (synced via `brg context` into `.bridge/roster.json` or configured via `teamRoster` / `emailDomain` in `.bridge/bridge.json`, legacy fallback `.bridge.json`) on shared accounts or machines (`~/.config/bridge/credentials.json` or session-scoped `.bridge/session_user.json`, kept in `.git/bridge/` when `.bridge/` is not git-ignored) and attaches `userEmail`, `actorEmail`, and `userName` to every seam, claim, handoff, scratchpad entry, and decision card.
    - **Off-Branch Savepoints, Undo & Automatic GC (`brg savepoint`, `brg undo`, `brg rollback`, `brg savepoint prune`, `brg savepoint disable|enable`):** Creates deduplicated off-branch snapshots (`refs/bridge-snapshots/<snap-id>` with untracked trees stored in `.git/objects` + `.git/bridge/snapshots.json`, or content-addressed `~/.cache/bridge/snapshots` for non-Git folders — zero unpacked copies in `<repo>/.bridge/snapshots/`), skips oversized (>5 MB) modified/untracked files during auto-guard, automatically prunes evicted refs and legacy `.bridge/snapshots/` folders, and rewinds step-by-step without `git reset --hard` (rescuing newly created untracked files into `.bridge/rescued/<snap-id>/`). Disable snapshots globally or per-project with `brg savepoint disable [--global|--project|--prune]` or `BRIDGE_SNAPSHOTS=0`, or disable Bridge entirely for a directory with `brg disable [--project|--prune]` / `.nobridge` / `BRIDGE_DISABLED=1`.
    - **Frozen File Locks & `PreToolUse` Guard (`brg freeze`, `brg unfreeze`, `brg guard`):** Protects sensitive files (`.env*`, `prisma/migrations/**`, billing modules) and enforces cross-worktree scope claims and automatic pre-mutation savepoints before agent tool execution.
    - **`PostToolUse` Inbound Prompt-Injection Guard (`brg guard --post`):** Zero-dependency deterministic scanner (`<10 ms` on 100 KB, bounded `maxScanBytes = 262144`) protecting **Claude Code** (`PostToolUse`) and **Antigravity** (`PostToolUse` + `PreInvocation` transcript fallback) against hidden XML directives (`<ip_reminder>`, `<system-reminder>`, `<instructions>`), bracketed overrides, imperative HTML comments, concealment phrasing, invisible Unicode smuggling, and credential/exfil lures (`INJ_EXFIL_COMBO`).
      - **Modes (`--mode` / `postGuard.mode`):** `warn` *(default — injects `additionalContext` / `overwriteResult` banner)*, `quarantine` *(redacts directive blocks or halts `CRITICAL` turns)*, and `audit-only`.
      - **Zero-Custody Local Audit (`brg guard --audit`):** Logs detection metadata (SHA-256 + secret-masked excerpt `<= 160` chars, never full raw payloads) to `.bridge/guard-audit.jsonl`.
-     - **Org Policy Sync & Precedence:** Workspace owners configure organization defaults in Bridge Settings (`/settings?tab=team-ai#post-guard-policy`), synced by `brg context` into `.bridge/org_post_guard.json` (and surfaced on `/fleet`). Effective resolution order: `CLI --mode > env > repo .bridge.json > org .bridge/org_post_guard.json > defaults` (with `allowPaths` / `allowPatterns` merged additively across org and repo configs).
+     - **Org Policy Sync & Precedence:** Workspace owners configure organization defaults in Bridge Settings (`/settings?tab=team-ai#post-guard-policy`), synced by `brg context` into `.bridge/org_post_guard.json` (and surfaced on `/fleet`). Effective resolution order: `CLI --mode > env > repo .bridge/bridge.json > org .bridge/org_post_guard.json > defaults` (with `allowPaths` / `allowPatterns` merged additively across org and repo configs).
      - **AFK Blocking Decision Escalation (`BRIDGE_AFK=1`):** When an unattended `/bridge-afk` (`BRIDGE_AFK=1`) or `quarantine` run triggers a `CRITICAL` `INJ_EXFIL_COMBO` detection (with `escalateOnAfkCritical: true`), `brg guard --post` halts the turn and dispatches a `BLOCKING` 1-Click Decision Card (`POST /api/v1/decide/escalate`) containing only redacted metadata (`Decision ID` surfaced in the stop message).
      - **Configuration & Env Overrides:** Optional `"postGuard"` block in `.bridge/bridge.json` (or `.bridge.json`): `{"enabled": true, "mode": "warn", "seamOnCritical": false, "escalateOnAfkCritical": true, "maxScanBytes": 262144, "allowPaths": [], "allowPatterns": []}`, plus `BRIDGE_POST_GUARD=0`, `BRIDGE_POST_GUARD_MODE=warn|quarantine|audit-only`, and `BRIDGE_POST_GUARD_ESCALATE_AFK=0|1`. *(Note: Codex CLI currently stays `PreToolUse`-only in `bridge setup codex` pending upstream `PostToolUse` tool-output exposure.)*
    - **Non-Git Workspace Linking (`brg init --project "<Project>" --client "<Workspace>"` / `brg link-project`):** Binds non-Git project folders to Bridge projects.
@@ -111,29 +111,55 @@ bridge setup git-hooks
 export BRIDGE_API_KEY="xrkey_v1.<payload>.<signature>"
 bridge auth login --api-key "$BRIDGE_API_KEY"
 
-# 2. Bind your repository (.bridge.json)
+# 2. Bind your repository (.bridge/bridge.json; legacy .bridge.json fallback still supported)
 bridge init
 
-# 3. Pull 7-day organizational context, custom instructions & 🟢/🟡/🔴 Alignment Check
-brg context --days 7 --team platform-eng --json
+# 3. Record your first seam write
+bridge seam win "Implemented OAuth login flow"
+
+# 4. Pull 7-day organizational context, custom instructions & 🟢/🟡/🔴 Alignment Check
+brg context --days 7 --json
 brg instructions show
 brg briefs --json
 
-# 4. Start a task branch and reserve file scope globs
-bridge tasks start task_104 --slug oauth-pkce
+# 5. Start a task branch and reserve file scope globs
+bridge tasks start <taskId> --slug oauth-pkce  # from: brg tasks list --json
 bridge claim "src/auth/*" --ttl 30m --reason "OAuth PKCE flow"
 
-# 5. Propose or check 1-Click Decisions when hitting a trade-off
+# 6. Propose or check 1-Click Decisions when hitting a trade-off
 bridge decide propose \
   --title "Token Storage Strategy" \
   --context "Choose between HttpOnly cookie session vs Web Worker token" \
   --options "HttpOnly Cookie,Web Worker Token" \
+  --mode advisory \
   --urgency HIGH
 
-# 6. Log high-signal seams and close your turn with a handoff
-bridge seam win "Implemented OAuth 2.1 PKCE verifier and unit tests"
+# 7. Close your turn by releasing leases and leaving a handoff
 bridge release --all
 bridge handoff "PKCE verifier merged; next up: token rotation endpoint"
+```
+
+### MCP Client Setup
+
+**Local stdio (`bridge-mcp`):**
+
+```bash
+claude mcp add bridge -- bridge-mcp
+```
+
+**Remote Streamable HTTP (`https://bridge.xray.tech/mcp`):**
+
+```json
+{
+  "mcpServers": {
+    "bridge": {
+      "url": "https://bridge.xray.tech/mcp",
+      "headers": {
+        "Authorization": "Bearer ${BRIDGE_API_KEY}"
+      }
+    }
+  }
+}
 ```
 
 ---
@@ -165,7 +191,7 @@ curl -sS "https://bridge.xray.tech/api/v1/decide?status=OPEN" \
 curl -sS -X POST "https://bridge.xray.tech/api/v1/fleet/seam" \
   -H "Authorization: Bearer $BRIDGE_API_KEY" \
   -H "Content-Type: application/json" \
-  -d '{"tag":"WIN","summary":"Verified OAuth 2.1 PKCE flow","repository":"owner/repo"}'
+  -d '{"tag":"WIN","summary":"Verified OAuth 2.1 PKCE flow","repository":"<owner>/<repo>"}'
 ```
 
 ---

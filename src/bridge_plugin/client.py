@@ -19,6 +19,7 @@ from .runtime import (
     EXIT_ERROR,
     EXIT_OFFLINE_SPOOLED,
     EXIT_OK,
+    SIGNUP_AND_KEY_HINT,
     emit_stderr,
 )
 
@@ -140,7 +141,7 @@ class BridgeClient:
                 data={
                     "ok": False,
                     "error": "AUTH_OR_CONFIG_MISSING",
-                    "message": "Missing BRIDGE_API_KEY and .bridge/bridge.json. Run 'bridge auth login' or 'bridge init'.",
+                    "message": f"Missing BRIDGE_API_KEY and .bridge/bridge.json. Run 'bridge auth login' or 'bridge init'. {SIGNUP_AND_KEY_HINT}",
                 },
                 error="AUTH_OR_CONFIG_MISSING",
             )

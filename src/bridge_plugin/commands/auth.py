@@ -41,6 +41,7 @@ from ..runtime import (
     EXIT_AUTH_MISSING,
     EXIT_ERROR,
     EXIT_OK,
+    SIGNUP_AND_KEY_HINT,
     detect_git_branch,
     detect_git_repo_slug,
     detect_git_root,
@@ -71,11 +72,7 @@ def handle_auth_login(
         api_key = (config.api_key or "").strip()
 
     if not api_key:
-        msg = (
-            "Provide an API key with --api-key or BRIDGE_API_KEY. Create a free workspace at "
-            "https://bridge.xray.tech/signup and generate a key (xrkey_v1.<payload>.<signature>) "
-            "in Settings -> API Keys. Quickstart: https://bridge.xray.tech/docs/quickstart"
-        )
+        msg = f"Provide an API key with --api-key or BRIDGE_API_KEY. {SIGNUP_AND_KEY_HINT}"
         emit_output(
             {
                 "ok": False,
@@ -88,12 +85,15 @@ def handle_auth_login(
         )
         return EXIT_AUTH_MISSING
 
-    if not api_key.startswith("xrkey_v1."):
-        msg = (
-            "That is not a Bridge API key. Keys use the format xrkey_v1.<payload>.<signature>. "
-            "Create a free workspace at https://bridge.xray.tech/signup, generate a key in "
-            "Settings -> API Keys, or see https://bridge.xray.tech/docs/quickstart."
-        )
+    key_parts = api_key.split(".")
+    if (
+        not api_key.startswith("xrkey_v1.")
+        or "<" in api_key
+        or ">" in api_key
+        or len(key_parts) != 3
+        or not all(part.strip() for part in key_parts)
+    ):
+        msg = f"That is not a valid Bridge API key. {SIGNUP_AND_KEY_HINT}"
         emit_output(
             {
                 "ok": False,
@@ -135,6 +135,25 @@ def handle_auth_login(
                 "serverError": check.error,
             },
             f"Error: {code}: {reason} It was not saved.",
+            force_json=force_json,
+            stdout_stream=stdout_stream,
+        )
+        return EXIT_AUTH_MISSING
+
+    if not check.ok and check.status_code == 0 and not org_id:
+        msg = (
+            "Could not reach Bridge to verify this API key offline, and the key payload "
+            f"has no decodable organizationId. It was not saved. {SIGNUP_AND_KEY_HINT}"
+        )
+        emit_output(
+            {
+                "ok": False,
+                "authenticated": False,
+                "verified": False,
+                "error": "UNVERIFIED_OFFLINE",
+                "message": msg,
+            },
+            f"Error: UNVERIFIED_OFFLINE: {msg}",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )
@@ -233,14 +252,18 @@ def handle_auth_whoami(
     """Display active Bridge authentication and verify against /api/v1/fleet/api-keys when online."""
     runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
     if not config.is_authenticated and not config.is_bound:
+        msg = (
+            "No Bridge API key or .bridge/bridge.json found. Run 'bridge auth login' or 'bridge init'. "
+            f"{SIGNUP_AND_KEY_HINT}"
+        )
         emit_output(
             {
                 "ok": False,
                 "authenticated": False,
                 "error": "NOT_AUTHENTICATED",
-                "message": "No Bridge API key or .bridge.json found. Run 'bridge auth login' or 'bridge init'.",
+                "message": msg,
             },
-            "Not authenticated. Run 'bridge auth login --api-key <key>' or export BRIDGE_API_KEY.",
+            f"Not authenticated. Run 'bridge auth login --api-key <key>' or export BRIDGE_API_KEY. {SIGNUP_AND_KEY_HINT}",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )
@@ -748,13 +771,14 @@ def handle_init(
         or ""
     ).strip()
     if not org_id:
+        msg = f"Run 'bridge auth login --api-key <key>' first, or provide --org <organizationId>. {SIGNUP_AND_KEY_HINT}"
         emit_output(
             {
                 "ok": False,
                 "error": "ORG_ID_REQUIRED",
-                "message": "Run 'bridge auth login --api-key <key>' first, or provide --org <organizationId>.",
+                "message": msg,
             },
-            "Error: Run 'bridge auth login --api-key <key>' first, or provide --org <organizationId>.",
+            f"Error: {msg}",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )
@@ -979,13 +1003,14 @@ def handle_status(
 ) -> int:
     """Inspect repo binding, active branch task/job state, local claims, and offline spool."""
     if not config.is_bound and not config.is_authenticated:
+        msg = f"Repository is not bound (.bridge/bridge.json missing) and BRIDGE_API_KEY is not set. {SIGNUP_AND_KEY_HINT}"
         emit_output(
             {
                 "ok": False,
                 "error": "AUTH_OR_CONFIG_MISSING",
-                "message": "Repository is not bound (.bridge.json missing) and BRIDGE_API_KEY is not set.",
+                "message": msg,
             },
-            "Bridge is not configured in this workspace. Run 'bridge init --org <orgId>' or set BRIDGE_API_KEY.",
+            f"Bridge is not configured in this workspace. Run 'bridge init --org <orgId>' or set BRIDGE_API_KEY. {SIGNUP_AND_KEY_HINT}",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )

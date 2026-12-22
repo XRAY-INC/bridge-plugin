@@ -24,6 +24,11 @@ EXIT_CONFIG_MISSING = 3
 EXIT_OFFLINE_SPOOLED = 4
 
 DEFAULT_API_URL = "https://bridge.xray.tech"
+SIGNUP_AND_KEY_HINT = (
+    "Create a free workspace at https://bridge.xray.tech/signup, generate an API key "
+    "(xrkey_v1.<payload>.<signature>) in Settings -> API Keys, or see "
+    "https://bridge.xray.tech/docs/quickstart."
+)
 
 
 def is_json_mode(force_json: bool = False, stdout_stream: Any = None) -> bool:

@@ -18,13 +18,15 @@ Create a free workspace at **[https://bridge.xray.tech/signup](https://bridge.xr
 
 Every `xrkey_v1` token (`xrkey_v1.<payload>.<signature>`) is cryptographically bound to an `organizationId` and a set of scopes (`fleet:read`, `fleet:write`, `tasks:sync`, `decide:read`, `decide:write`, `briefs:read`).
 
-Include these headers on every request:
+Include these headers on requests (`x-organization-id` is optional for org-bound `xrkey_v1` keys; `x-idempotency-key` is recommended for mutations `POST`/`PATCH`/`DELETE` only, not `GET`):
 
 ```http
 Authorization: Bearer xrkey_v1.<payload>.<signature>
-x-organization-id: <org_id>
 Content-Type: application/json
 Accept: application/json
+# Optional for org-bound xrkey_v1 keys:
+x-organization-id: <org_id>
+# Recommended on mutations (POST/PATCH/DELETE) only:
 x-idempotency-key: <deterministic-sha256-hex>
 ```
 

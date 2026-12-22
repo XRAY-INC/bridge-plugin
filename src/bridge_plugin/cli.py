@@ -33,6 +33,7 @@ from .commands.context import (
     handle_instructions,
 )
 from .commands.decide import (
+    _parse_caveats_input,
     handle_decide_annotate,
     handle_decide_check,
     handle_decide_edit,
@@ -90,6 +91,24 @@ from .runtime import (
     detect_runtime_context,
     emit_output,
 )
+
+
+class _SplitCaveatAction(argparse.Action):
+    """Expand each CLI --caveat/--caveats string (pipe-separated or JSON array) into list items."""
+
+    def __call__(
+        self,
+        parser: argparse.ArgumentParser,
+        namespace: argparse.Namespace,
+        values: str | Sequence[Any] | None,
+        option_string: str | None = None,
+    ) -> None:
+        current = list(getattr(namespace, self.dest, None) or [])
+        if isinstance(values, str):
+            current.extend(_parse_caveats_input(values))
+        elif values is not None:
+            current.extend(_parse_caveats_input(str(values)))
+        setattr(namespace, self.dest, current)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -459,7 +478,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dec_prop_p.add_argument("--confidence", help="AI confidence score (0-100) or level (high, medium, low).")
     dec_prop_p.add_argument("--confidence-reason", dest="confidence_reason", help="Why AI holds that confidence level.")
-    dec_prop_p.add_argument("--caveat", "--caveats", action="append", dest="caveats", help="AI caveat or risk note (repeatable or pipe-separated / JSON array).")
+    dec_prop_p.add_argument("--caveat", "--caveats", action=_SplitCaveatAction, dest="caveats", help="AI caveat or risk note (repeatable or pipe-separated / JSON array).")
     dec_prop_p.add_argument("--additional-info", "--notes", dest="additional_info", help="Extra background context or plain-English notes for reviewers.")
     dec_prop_p.add_argument("--task", help="Blocked task ID (defaults to current branch task).")
     dec_prop_p.add_argument("--job", help="Source agent job ID.")
@@ -491,7 +510,7 @@ def build_parser() -> argparse.ArgumentParser:
         dec_edit_p.add_argument("--scores", help="Updated matrix scores ('optIdx:critIdx:score[:rationale]' or JSON array).")
         dec_edit_p.add_argument("--confidence", help="AI confidence score (0-100) or level (high, medium, low).")
         dec_edit_p.add_argument("--confidence-reason", dest="confidence_reason", help="Why AI holds that confidence level.")
-        dec_edit_p.add_argument("--caveat", "--caveats", action="append", dest="caveats", help="AI caveat or risk note (repeatable or pipe-separated / JSON array).")
+        dec_edit_p.add_argument("--caveat", "--caveats", action=_SplitCaveatAction, dest="caveats", help="AI caveat or risk note (repeatable or pipe-separated / JSON array).")
         dec_edit_p.add_argument("--append-caveats", dest="append_caveats", action="store_true", default=False, help="Append caveats instead of replacing existing ones.")
         dec_edit_p.add_argument("--additional-info", "--notes", dest="additional_info", help="Extra background context or plain-English notes.")
         dec_edit_p.add_argument("--append-info", dest="append_info", action="store_true", default=False, help="Append additional info instead of replacing existing notes.")
@@ -502,7 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
         dec_ann_p.add_argument("decision_id", help="Decision ID.")
         dec_ann_p.add_argument("--confidence", help="AI confidence score (0-100) or level (high, medium, low).")
         dec_ann_p.add_argument("--confidence-reason", dest="confidence_reason", help="Why AI holds that confidence level.")
-        dec_ann_p.add_argument("--caveat", "--caveats", action="append", dest="caveats", help="AI caveat or risk note (repeatable or pipe-separated / JSON array).")
+        dec_ann_p.add_argument("--caveat", "--caveats", action=_SplitCaveatAction, dest="caveats", help="AI caveat or risk note (repeatable or pipe-separated / JSON array).")
         dec_ann_p.add_argument("--replace-caveats", dest="replace_caveats", action="store_true", default=False, help="Replace existing caveats instead of appending.")
         dec_ann_p.add_argument("--additional-info", "--notes", dest="additional_info", help="Extra background context or plain-English notes.")
         dec_ann_p.add_argument("--replace-info", dest="replace_info", action="store_true", default=False, help="Replace existing extra notes instead of appending.")
