@@ -71,26 +71,36 @@ def handle_auth_login(
         api_key = (config.api_key or "").strip()
 
     if not api_key:
+        msg = (
+            "Provide an API key with --api-key or BRIDGE_API_KEY. Create a free workspace at "
+            "https://bridge.xray.tech/signup and generate a key (xrkey_v1.<payload>.<signature>) "
+            "in Settings -> API Keys. Quickstart: https://bridge.xray.tech/docs/quickstart"
+        )
         emit_output(
             {
                 "ok": False,
                 "error": "API_KEY_REQUIRED",
-                "message": "Provide --api-key <xrkey_v1...>, pipe via '--api-key -', or set BRIDGE_API_KEY.",
+                "message": msg,
             },
-            "Error: Provide --api-key <xrkey_v1...> or set BRIDGE_API_KEY.",
+            f"Error: {msg}",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )
         return EXIT_AUTH_MISSING
 
     if not api_key.startswith("xrkey_v1."):
+        msg = (
+            "That is not a Bridge API key. Keys use the format xrkey_v1.<payload>.<signature>. "
+            "Create a free workspace at https://bridge.xray.tech/signup, generate a key in "
+            "Settings -> API Keys, or see https://bridge.xray.tech/docs/quickstart."
+        )
         emit_output(
             {
                 "ok": False,
                 "error": "INVALID_API_KEY",
-                "message": "That is not a Bridge API key. Keys start with xrkey_v1. Create one in Settings.",
+                "message": msg,
             },
-            "Error: That is not a Bridge API key. Keys start with xrkey_v1. Create one in Settings.",
+            f"Error: {msg}",
             force_json=force_json,
             stdout_stream=stdout_stream,
         )

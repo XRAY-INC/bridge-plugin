@@ -1,8 +1,19 @@
 # `bridge-plugin` (`bridge` / `brg` CLI, MCP Server & Universal Agent Skills)
 
-Zero-dependency, agent-native CLI, Model Context Protocol (MCP) server, and Cross-Agent Skills (`agentskills.io`) SDK for **[Bridge (`https://bridge.xray.tech`)](https://bridge.xray.tech)**.
+Shared team context layer, terminal decision gate, and seam write-back for **Claude Code**, **Cursor**, **Codex**, **Windsurf**, and **Antigravity**.
 
-Works across **Claude Code**, **Claude Desktop**, **OpenAI Codex**, **Cursor**, **Windsurf**, and **Gemini CLI**, as well as CI/CD pipelines (`GitHub Actions`, `GitLab CI`, `Railway`, `Vercel`).
+Zero-dependency, agent-native CLI, Model Context Protocol (MCP) server, and Cross-Agent Skills (`agentskills.io`) SDK for **[Bridge (`https://bridge.xray.tech`)](https://bridge.xray.tech)**. Also works with **Claude Desktop**, **Gemini CLI**, and CI/CD pipelines (`GitHub Actions`, `GitLab CI`, `Railway`, `Vercel`).
+
+---
+
+## Step 0: Get a Free Workspace & API Key
+
+1. Create a free workspace at **[https://bridge.xray.tech/signup](https://bridge.xray.tech/signup)** *(30-day free trial, no credit card)*.
+2. Generate an API key (`xrkey_v1.<payload>.<signature>`) in **Settings → API Keys**.
+3. Reference links:
+   - **Docs:** [https://bridge.xray.tech/docs](https://bridge.xray.tech/docs)
+   - **OpenAPI Spec:** [https://bridge.xray.tech/openapi.json](https://bridge.xray.tech/openapi.json)
+   - **Remote MCP Endpoint:** `https://bridge.xray.tech/mcp`
 
 ---
 
@@ -53,7 +64,7 @@ Works across **Claude Code**, **Claude Desktop**, **OpenAI Codex**, **Cursor**, 
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-export BRIDGE_API_KEY="xrkey_v1..."
+export BRIDGE_API_KEY="xrkey_v1.<payload>.<signature>"
 curl -fsSL https://bridge.xray.tech/install.sh | sh
 ```
 
@@ -96,8 +107,8 @@ bridge setup git-hooks
 ## Quickstart
 
 ```bash
-# 1. Authenticate with your Bridge API key (xrkey_v1...)
-export BRIDGE_API_KEY="xrkey_v1..."
+# 1. Authenticate with your Bridge API key (xrkey_v1.<payload>.<signature>)
+export BRIDGE_API_KEY="xrkey_v1.<payload>.<signature>"
 bridge auth login --api-key "$BRIDGE_API_KEY"
 
 # 2. Bind your repository (.bridge.json)
@@ -123,6 +134,38 @@ bridge decide propose \
 bridge seam win "Implemented OAuth 2.1 PKCE verifier and unit tests"
 bridge release --all
 bridge handoff "PKCE verifier merged; next up: token rotation endpoint"
+```
+
+---
+
+## Direct REST API Quickstart
+
+Call Bridge directly over HTTPS with `Authorization: Bearer $BRIDGE_API_KEY` (full spec at [https://bridge.xray.tech/openapi.json](https://bridge.xray.tech/openapi.json)):
+
+```bash
+export BRIDGE_API_KEY="xrkey_v1.<payload>.<signature>"
+
+# Check API & compatibility version
+curl -sS "https://bridge.xray.tech/api/v1/version" \
+  -H "Authorization: Bearer $BRIDGE_API_KEY"
+
+# Pull 7-day organizational context snapshot
+curl -sS "https://bridge.xray.tech/api/v1/fleet/context?days=7" \
+  -H "Authorization: Bearer $BRIDGE_API_KEY"
+
+# Fetch latest ORG and TEAM Morning Briefs + 72h corrections
+curl -sS "https://bridge.xray.tech/api/v1/briefs" \
+  -H "Authorization: Bearer $BRIDGE_API_KEY"
+
+# List open 1-Click Decision Cards
+curl -sS "https://bridge.xray.tech/api/v1/decide?status=OPEN" \
+  -H "Authorization: Bearer $BRIDGE_API_KEY"
+
+# Log a high-signal seam
+curl -sS -X POST "https://bridge.xray.tech/api/v1/fleet/seam" \
+  -H "Authorization: Bearer $BRIDGE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"tag":"WIN","summary":"Verified OAuth 2.1 PKCE flow","repository":"owner/repo"}'
 ```
 
 ---

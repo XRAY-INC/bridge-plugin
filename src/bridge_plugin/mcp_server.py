@@ -1,4 +1,4 @@
-"""Stdio JSON-RPC 2.0 MCP Server for Bridge: 3 Resources, 3 Prompts, and 8 Consolidated Tools (<1300 schema tokens)."""
+"""Stdio JSON-RPC 2.0 MCP Server for Bridge: 3 Resources, 3 Prompts, and 8 Consolidated Tools (<1600 schema tokens)."""
 
 from __future__ import annotations
 
@@ -60,7 +60,12 @@ from .runtime import (
     detect_runtime_context,
 )
 
-MCP_PROTOCOL_VERSION = "2024-11-05"
+SUPPORTED_MCP_PROTOCOL_VERSIONS: tuple[str, ...] = (
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+)
+MCP_PROTOCOL_VERSION = SUPPORTED_MCP_PROTOCOL_VERSIONS[0]
 
 # ---------------------------------------------------------------------------
 # 1. Three URI-Addressed MCP Resources
@@ -120,7 +125,7 @@ MCP_PROMPTS: list[dict[str, Any]] = [
 ]
 
 # ---------------------------------------------------------------------------
-# 3. Eight Consolidated Action Tools (< 1300 total schema tokens; every field a handler reads is declared,
+# 3. Eight Consolidated Action Tools (< 1600 total schema tokens; every field a handler reads is declared,
 #    old names are listed as deprecated in the descriptions, and only `action` defaults are spelled out
 #    where the default writes: the handlers apply the rest)
 # ---------------------------------------------------------------------------
@@ -134,8 +139,31 @@ _I: dict[str, Any] = {"type": "integer"}
 _COMMON: dict[str, Any] = {"cwd": _S, "org": _S, "internal": _B}
 
 
-def _tool(name: str, description: str, props: dict[str, Any], **extra: Any) -> dict[str, Any]:
-    return {"name": name, "description": description, "inputSchema": {"type": "object", "properties": {**props, **_COMMON}, **extra}}
+def _ann(read_only: bool, destructive: bool, idempotent: bool, open_world: bool = True) -> dict[str, bool]:
+    return {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+
+
+def _tool(
+    name: str,
+    description: str,
+    props: dict[str, Any],
+    *,
+    annotations: dict[str, bool] | None = None,
+    **extra: Any,
+) -> dict[str, Any]:
+    tool_def: dict[str, Any] = {
+        "name": name,
+        "description": description,
+        "inputSchema": {"type": "object", "properties": {**props, **_COMMON}, **extra},
+    }
+    if annotations is not None:
+        tool_def["annotations"] = annotations
+    return tool_def
 
 
 MCP_TOOLS: list[dict[str, Any]] = [
@@ -152,16 +180,19 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "repo": _S,
             "branch": _S,
         },
+        annotations=_ann(False, False, True),
     ),
     _tool(
         "bridge_context_pull",
         "Pull 7d context: tasks, decisions, leases, seams, briefs.",
         {"days": _I, "team": _S, "repo": _S},
+        annotations=_ann(True, False, True),
     ),
     _tool(
         "bridge_brief_latest",
         "ORG/TEAM briefs and 72h corrections.",
         {"team": _S, "kind": {"type": "string", "enum": ["DAILY_BRIEF", "ACCOMPLISHMENT_DIGEST", "TEAM_ROLLUP"]}},
+        annotations=_ann(True, False, True),
     ),
     _tool(
         "bridge_seam",
@@ -185,6 +216,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "bind_repo": _B,
             "limit": _I,
         },
+        annotations=_ann(False, True, False),
     ),
     _tool(
         "bridge_decide",
@@ -201,9 +233,9 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "criteria": _S,
             "scores": _S,
             "flow": _S,
-            "confidence": {"description": "0-100|high|med|low"},
+            "confidence": {"type": "string", "description": "0-100|high|med|low"},
             "confidence_reason": _S,
-            "caveats": {"description": "string|string[]"},
+            "caveats": {"type": "array", "items": _S, "description": "string|string[]"},
             "append_caveats": _B,
             "replace_caveats": _B,
             "additional_info": _S,
@@ -219,6 +251,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "status": _S,
             "limit": {"type": "integer", "minimum": 1, "maximum": 100},
         },
+        annotations=_ann(False, False, False),
     ),
     _tool(
         "bridge_scope",
@@ -234,6 +267,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "repo": _S,
             "agent": _S,
         },
+        annotations=_ann(False, True, False),
     ),
     _tool(
         "bridge_job",
@@ -261,6 +295,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "notes": _S,
             "failed": _B,
         },
+        annotations=_ann(False, False, False),
     ),
     _tool(
         "bridge_fact",
@@ -271,6 +306,7 @@ MCP_TOOLS: list[dict[str, Any]] = [
             "kind": {"type": "string", "enum": ["OUTCOME", "DECISION", "COMMITMENT", "BLOCKER", "ACCOMPLISHMENT"]},
             "confidence": {"type": "integer", "minimum": 1, "maximum": 100},
         },
+        annotations=_ann(False, False, False),
         required=["statement"],
     ),
 ]
@@ -1198,8 +1234,14 @@ def handle_jsonrpc_message(
 
     try:
         if method == "initialize":
+            requested_version = str(params.get("protocolVersion") or "").strip()
+            negotiated_version = (
+                requested_version
+                if requested_version in SUPPORTED_MCP_PROTOCOL_VERSIONS
+                else MCP_PROTOCOL_VERSION
+            )
             result = {
-                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "protocolVersion": negotiated_version,
                 "capabilities": {
                     "resources": {"subscribe": False, "listChanged": False},
                     "prompts": {"listChanged": False},

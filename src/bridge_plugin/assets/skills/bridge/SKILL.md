@@ -5,7 +5,7 @@ description: Connect AI coding agents to Bridge (https://bridge.xray.tech) via t
 
 # Bridge Agent Skill (`bridge` / `brg` & `bridge-mcp`)
 
-Use this skill whenever operating in a repository bound to **Bridge** (`.bridge.json`) or when `BRIDGE_API_KEY` is configured.
+Use this skill whenever operating in a repository bound to **Bridge** (`.bridge.json`) or when `BRIDGE_API_KEY` is configured. Need a workspace or API key? Sign up free at [https://bridge.xray.tech/signup](https://bridge.xray.tech/signup) and generate a key (`xrkey_v1.<payload>.<signature>`) in **Settings → API Keys**.
 
 For specialized guidance, see the 5 focused skills in this repository:
 - [`skills/bridge-context/SKILL.md`](../bridge-context/SKILL.md) — Session boot context gate (`bridge_context_pull` / `brg context`), Organization Custom Instructions enforcement, spoken claims vs. verified proof, and **🟢 Green / 🟡 Yellow / 🔴 Red Alignment Check**.
@@ -25,7 +25,7 @@ When invoking `bridge` or `brg` from a non-TTY subprocess, `stdout` is guarantee
 | `0` | **Success** | Parse JSON response on `stdout` and continue. |
 | `1` | **API / Validation / Usage Error** | Inspect `error` field in JSON output and self-correct arguments. A mistyped flag or missing argument is `USAGE_ERROR` (exit 1, JSON on `stdout`), never a block. |
 | `2` | **Concurrency / Governance Block** | **STOP IMMEDIATELY.** Either another agent holds an overlapping scope lease (`LEASE_CONFLICT`) or the active task is blocked by an open `Decision` (`BLOCKED_ON_DECISION`). Do not bypass. Exit 2 means only these two things. |
-| `3` | **Auth / Config Missing** | Run `bridge status` or prompt user to configure `BRIDGE_API_KEY` / run `bridge init`. |
+| `3` | **Auth / Config Missing** | Run `bridge status`, create a key (`xrkey_v1.<payload>.<signature>`) at https://bridge.xray.tech/signup (**Settings → API Keys**), configure `BRIDGE_API_KEY`, or run `bridge init`. |
 | `4` | **Offline Spooled** | Mutation was safely queued to `.bridge/spool.jsonl` with a deterministic `idempotencyKey`. Proceed normally; run `bridge seam flush` when connectivity resumes. |
 
 ---

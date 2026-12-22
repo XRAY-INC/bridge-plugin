@@ -11,7 +11,12 @@ Use this skill when writing scripts, webhooks, CI/CD steps, or custom integratio
 
 ## 1. Authentication & Standard Request Headers
 
-Every `xrkey_v1` token (`xrkey_v1.<payloadB64>.<hmacSigB64>`) is cryptographically bound to an `organizationId` and a set of scopes (`fleet:read`, `fleet:write`, `tasks:sync`, `decide:read`, `decide:write`, `briefs:read`).
+Create a free workspace at **[https://bridge.xray.tech/signup](https://bridge.xray.tech/signup)** *(30-day free trial, no credit card)* and generate an API key in **Settings → API Keys**.
+
+- **API Reference:** [https://bridge.xray.tech/docs/api](https://bridge.xray.tech/docs/api)
+- **OpenAPI Spec:** [https://bridge.xray.tech/openapi.json](https://bridge.xray.tech/openapi.json)
+
+Every `xrkey_v1` token (`xrkey_v1.<payload>.<signature>`) is cryptographically bound to an `organizationId` and a set of scopes (`fleet:read`, `fleet:write`, `tasks:sync`, `decide:read`, `decide:write`, `briefs:read`).
 
 Include these headers on every request:
 
@@ -28,6 +33,15 @@ x-idempotency-key: <deterministic-sha256-hex>
 ---
 
 ## 2. Core Endpoints Reference
+
+### 2.0 Service Version & Key Verification
+- **`GET /api/v1/version`** — Returns API version and CLI compatibility metadata.
+- **`GET /api/v1/fleet/api-keys`** — Verifies the active `xrkey_v1.<payload>.<signature>` token and returns workspace key metadata.
+
+```bash
+curl -sS "https://bridge.xray.tech/api/v1/version" \
+  -H "Authorization: Bearer $BRIDGE_API_KEY"
+```
 
 ### 2.1 Distilled 7-Day Organizational Context
 - **`GET /api/v1/fleet/context?days=7&team=<slug>&repository=<owner/name>`**
@@ -119,6 +133,13 @@ curl -sS "https://bridge.xray.tech/api/v1/fleet/context?days=7&team=platform-eng
 - **`GET | POST | PATCH | DELETE /api/v1/fleet/seam`**
   - `POST`: `{ "tag": "WIN" | "DECISION" | "FRICTION" | "HANDOFF", "summary": "...", "repository": "owner/name", "project": "Optional Project", "createdAt": "2026-10-15", "historical": true, "gitBranch": "main", "commitSha": "...", "taskId": "..." }` (15-minute sliding deduplication window for live seams).
   - `PATCH`: `{ "id": "<seamId>", "summary": "<optional>", "project": "<projectNameOrSlug>", "bindRepositoryToProject": true, "createdAt": "2026-10-15", "historical": true }`.
+
+```bash
+curl -sS -X POST "https://bridge.xray.tech/api/v1/fleet/seam" \
+  -H "Authorization: Bearer $BRIDGE_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"tag":"WIN","summary":"Verified OAuth 2.1 PKCE flow","repository":"owner/name"}'
+```
 - **`GET | POST | PATCH /api/v1/projects`**
   - `GET`: List workspace projects with `repositoryFullName`, `clientName`, `description`, `seamCount`, and `taskCount`.
   - `POST` (upsert) / `PATCH`: `{ "name": "Project Name", "repositoryFullName": "owner/repo-or-slug", "clientName": "Acme Corp", "description": "..." }`.
