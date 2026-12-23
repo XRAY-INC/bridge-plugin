@@ -81,7 +81,6 @@ class BridgeClient:
         if self.config.api_key and not anonymous:
             key = self.config.api_key.strip()
             headers["Authorization"] = f"Bearer {key}"
-            headers["x-api-key"] = key
         if self.config.organization_id and not anonymous:
             headers["x-organization-id"] = self.config.organization_id.strip()
         if self.config.is_work_context and self.config.repository and not anonymous:
