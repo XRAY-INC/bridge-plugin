@@ -15,7 +15,7 @@ Use this skill when driving **Bridge (`https://bridge.xray.tech`)** from a termi
 
 1. **CLI Flags:** `--url`, `--org`, `--repo`, `--api-key`, `--json`
 2. **Environment Variables:**
-   - `BRIDGE_API_KEY` (token format: `xrkey_v1.<payload>.<sig>`)
+   - `BRIDGE_API_KEY` (token format: `xrkey_v1.<payload>.<signature>`)
    - `BRIDGE_API_URL` (defaults to `https://bridge.xray.tech`; `BRIDGE_URL` is accepted as an alias, and `BRIDGE_API_URL` wins when both are set). Write results include the `apiUrl` they were sent to.
    - `BRIDGE_ORG_ID`
    - `BRIDGE_REPO` (`owner/name`)
@@ -32,8 +32,8 @@ env:
 ```
 
 ```bash
-# Authenticate and verify key against Bridge
-export BRIDGE_API_KEY="xrkey_v1..."
+# Authenticate and verify key against Bridge (create a free workspace at https://bridge.xray.tech/signup -> Settings -> API Keys)
+export BRIDGE_API_KEY="xrkey_v1.<payload>.<signature>"
 brg auth login --api-key "$BRIDGE_API_KEY"
 brg auth whoami --verify
 
@@ -62,7 +62,7 @@ Anything else, such as `brg user help`, exits `1` with `UNKNOWN_TEAMMATE` and sa
 ## 2. Deterministic JSON Output & Semantic Exit Codes
 
 - When `stdout` is a non-TTY pipe (all headless agent subprocesses) or when `--json` is passed, `brg` emits **deterministic JSON on `stdout`** and routes human notices to `stderr`.
-- Two exceptions: `brg` with no command prints help text, and a usage error (unknown command or flag, missing argument) is printed by the argument parser to `stderr` with exit code `2` and nothing on `stdout`. Treat empty `stdout` with exit `2` as a usage error, not a block.
+- `brg` with no command prints help text. A usage error (unknown command or flag, missing argument) emits `{"ok":false,"error":"USAGE_ERROR",...}` JSON on `stdout` (when non-TTY or `--json`) and exits `1`, never `2`.
 - Always inspect the process exit code:
 
 | Exit Code | Constant | Meaning | Agent Action |

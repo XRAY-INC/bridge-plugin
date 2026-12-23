@@ -872,6 +872,14 @@ def handle_jobs_list(
     return resp.exit_code
 
 
+def _normalize_str_list(raw: Any) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, list):
+        return [str(item).strip() for item in raw if str(item).strip()]
+    return [item.strip() for item in str(raw).split(",") if item.strip()]
+
+
 def handle_jobs_dispatch(
     args: Any,
     config: BridgeConfig,
@@ -907,7 +915,7 @@ def handle_jobs_dispatch(
     verify_cmd = str(getattr(args, "verify_cmd", None) or "npm test").strip()
     harness = str(getattr(args, "harness", None) or "claude-code").strip()
     raw_frozen = getattr(args, "frozen_globs", None) or "prisma/migrations/**"
-    frozen_globs = [g.strip() for g in str(raw_frozen).split(",") if g.strip()]
+    frozen_globs = _normalize_str_list(raw_frozen)
 
     if not capsule_id:
         cap_body: dict[str, Any] = {
@@ -989,7 +997,7 @@ def handle_jobs_claim(
     )
     branch = getattr(args, "branch", None) or detect_git_branch(cwd=config.workspace_root, env=config.env)
     raw_globs = getattr(args, "globs", None) or "src/**"
-    globs = [g.strip() for g in str(raw_globs).split(",") if g.strip()]
+    globs = _normalize_str_list(raw_globs)
 
     body: dict[str, Any] = {
         "action": "claim",
@@ -1046,8 +1054,8 @@ def handle_jobs_complete(
         return EXIT_ERROR
 
     runtime = detect_runtime_context(cwd=config.workspace_root, env=config.env, api_key=config.api_key)
-    files_raw = getattr(args, "files", None) or ""
-    files_modified = [f.strip() for f in str(files_raw).split(",") if f.strip()]
+    files_raw = getattr(args, "files", None)
+    files_modified = _normalize_str_list(files_raw)
 
     body: dict[str, Any] = {
         "action": "complete",
@@ -1288,7 +1296,7 @@ def handle_tasks_capsule(
         body["taskId"] = task_id
 
     if raw_frozen:
-        body["frozenGlobs"] = [g.strip() for g in str(raw_frozen).split(",") if g.strip()]
+        body["frozenGlobs"] = _normalize_str_list(raw_frozen)
     if verify_cmd:
         body["verificationCommand"] = str(verify_cmd).strip()
     if config.organization_id:

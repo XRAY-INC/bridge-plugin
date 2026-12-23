@@ -277,7 +277,7 @@ def test_auth_init_status_and_setup_commands(tmp_path: Path) -> None:
         ["auth", "login", "--api-key", "-", "--org", "org_acme"],
         cwd=tmp_path,
         env=env,
-        stdin_stream=io.StringIO("xrkey_v1.acme_secret_key_123456\n"),
+        stdin_stream=io.StringIO("xrkey_v1.acmepayload.acmesig\n"),
         stdout_stream=out_login,
         transport=lambda _req, _timeout: (200, b'{"ok": true, "keys": []}'),
     )

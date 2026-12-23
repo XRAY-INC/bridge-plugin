@@ -260,25 +260,31 @@ def _parse_caveats_input(raw_caveats: str | list[Any] | None) -> list[str]:
     if not raw_caveats:
         return []
     items: list[str] = []
-    raw_list = raw_caveats if isinstance(raw_caveats, list) else [raw_caveats]
-    for entry in raw_list:
-        if entry is None:
-            continue
-        text = str(entry).strip()
-        if not text:
-            continue
-        if text.startswith("["):
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, list):
-                    items.extend(str(v).strip() for v in parsed if str(v).strip())
-                    continue
-            except Exception:
-                pass
-        for line in text.replace("|", "\n").splitlines():
-            cleaned = line.strip()
+    if isinstance(raw_caveats, list):
+        for entry in raw_caveats:
+            if entry is None:
+                continue
+            cleaned = str(entry).strip()
             if cleaned:
                 items.append(cleaned)
+    else:
+        text = str(raw_caveats).strip()
+        if text:
+            parsed_list: list[Any] | None = None
+            if text.startswith("["):
+                try:
+                    candidate = json.loads(text)
+                    if isinstance(candidate, list):
+                        parsed_list = candidate
+                except Exception:
+                    parsed_list = None
+            if parsed_list is not None:
+                items.extend(str(v).strip() for v in parsed_list if str(v).strip())
+            else:
+                for line in text.replace("|", "\n").splitlines():
+                    cleaned = line.strip()
+                    if cleaned:
+                        items.append(cleaned)
     deduped: list[str] = []
     seen: set[str] = set()
     for item in items:
